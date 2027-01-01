@@ -17,11 +17,24 @@ const FILES = '/b/dev/api/site/files/';
 const HIDDEN = ['refused', 'question', 'from', 'messages', 'start', 'done'];
 
 class StubElement {
+  /** What has the focus. */
+  static active = null;
   children = [];
   listeners = new Map();
-  disabled = false;
+  #disabled = false;
   constructor(hidden) {
     this.hidden = hidden;
+  }
+  get disabled() {
+    return this.#disabled;
+  }
+  /** What is disabled loses the focus. */
+  set disabled(is) {
+    this.#disabled = is;
+    if (is && this.isFocused) StubElement.active = null;
+  }
+  get isFocused() {
+    return StubElement.active === this;
   }
   get textContent() {
     return this.children.map((it) => (typeof it === 'string' ? it : it.textContent)).join('');
@@ -39,7 +52,8 @@ class StubElement {
     return this.listeners.get(type)({});
   }
   focus() {
-    this.isFocused = true;
+    assert.ok(!this.disabled && !this.hidden);
+    StubElement.active = this;
   }
   scrollIntoView() {
     this.seen = this.textContent;
@@ -52,9 +66,10 @@ const json = (status, body) => ({ status, ok: status < 300, json: async () => st
 /**
  * The page, and a workspace that holds the site `first`. `answers` are what it
  * says to the first times it is asked to replace that, in the place of what it
- * would say.
+ * would say, and `toFiles` the same for the files.
  */
-function page({ answers = [], keepsNothing = false } = {}) {
+function page({ answers = [], keepsNothing = false, toFiles = [] } = {}) {
+  StubElement.active = null;
   const elements = new Map();
   const find = (id) => {
     if (!elements.has(id)) {
@@ -73,6 +88,8 @@ function page({ answers = [], keepsNothing = false } = {}) {
     async fetch(path, { method, body }) {
       requests.push(`${method} ${path}`);
       if (path.startsWith(FILES)) {
+        const stopped = toFiles.shift();
+        if (stopped) return stopped;
         const name = path.slice(FILES.length);
         assert.equal(shaOf(Buffer.from(body)), name);
         if (!keepsNothing) workspace.kept.set(name, Buffer.from(body).toString());
@@ -95,11 +112,18 @@ function page({ answers = [], keepsNothing = false } = {}) {
   const el = (id) => find(`open-${id}`);
   return {
     ...{ el, requests, workspace },
-    choose: (file) => {
-      el('file').files = file ? [file] : [];
-      return el('file').fire('change');
+    /** As in Chromium, the file that the field has already is no change. */
+    async choose(file) {
+      const field = el('file');
+      const value = file?.name ?? '';
+      if (value && value === field.value) return;
+      Object.assign(field, { value, files: file ? [file] : [] });
+      await field.fire('change');
     },
-    press: () => el('replace').fire('click'),
+    press() {
+      el('replace').focus();
+      return el('replace').fire('click');
+    },
     /** What the page says, which has to be in sight. */
     says() {
       const { textContent, seen } = el('says');
@@ -182,7 +206,8 @@ test('a page or a folder is explained', async () => {
     await tab.choose(file);
     assert.equal(
       tab.says(),
-      'This is not a zip. Choose the file that ends in .zip, before it is unpacked.',
+      `${file.name}: ` +
+        'This is not a zip. Choose the file that ends in .zip, before it is unpacked.',
     );
     assert.deepEqual(tab.shows(), []);
   }
@@ -239,11 +264,11 @@ test('a site that is too large for this browser can go on at its own', async () 
   await tab.choose(zip(many));
   assert.equal(
     tab.says(),
-    'There are 101 files in this zip. In this browser a site has at most 100 files with 10 MB ' +
+    'shoes.zip: There are 101 files in this zip. In this browser a site has at most 100 files with 10 MB ' +
       'together. Your own site can take more: open the zip there.',
   );
   await tab.choose(zip([{ name: 'a\u202eb.html', content: Buffer.alloc(512 * 1024 + 1) }]));
-  assert.match(tab.says(), /^A file in this zip is larger than the 512 KB/);
+  assert.match(tab.says(), /^shoes\.zip: A file in this zip is larger than the 512 KB/);
   const name = tab.el('says').children.at(-1);
   assert.deepEqual([name.tag, name.textContent], ['bdi', 'a\u202eb.html']);
   assert.deepEqual([tab.shows(), tab.requests], [[], []]);
@@ -287,9 +312,10 @@ test('what is not kept here is said, and nothing is replaced', async () => {
   const tab = page({ answers: [json(400, { error: 'refused', refused: sentences })] });
   await tab.choose(zip(SHOP));
   await tab.press();
-  assert.equal(tab.says(), 'This site cannot be opened here, and nothing was replaced:');
+  assert.equal(tab.says(), 'shoes.zip: This site cannot be opened here, and nothing was replaced:');
   assert.deepEqual(tab.el('refused').children.map((it) => it.textContent), sentences);
   assert.deepEqual(tab.shows(), ['refused']);
+  assert.equal(tab.el('file').isFocused, true, 'the next to press');
   await tab.choose(zip(SHOP));
   assert.deepEqual(tab.shows(), ['question'], 'another one begins anew');
 });
@@ -308,9 +334,34 @@ test('whatever goes wrong, another press goes on', async () => {
     assert.match(tab.says(), said);
     assert.deepEqual(tab.shows(), ['question']);
     assert.deepEqual([tab.el('replace').disabled, tab.el('file').disabled], [false, false]);
+    assert.equal(tab.el('replace').isFocused, true);
     await tab.press();
     assert.deepEqual(tab.shows(), ['done']);
   }
+});
+
+test('a file that is not taken ends the sending, and is said', async () => {
+  for (const [status, said] of [
+    [507, /^There is no room for this site/],
+    [401, /^You have to sign in again first\./],
+  ]) {
+    const tab = page({ toFiles: [json(status, { error: 'x' })] });
+    await tab.choose(zip(SHOP));
+    await tab.press();
+    assert.match(tab.says(), said);
+    assert.equal(tab.requests.length, 2, 'the list, and one file');
+    await tab.press();
+    assert.deepEqual(tab.shows(), ['done']);
+  }
+});
+
+test('a zip that was mended opens under the same name', async () => {
+  const tab = page();
+  await tab.choose(new File(['<h1>Hi</h1>'], 'shoes.zip'));
+  assert.match(tab.says(), /^shoes\.zip: This is not a zip\./);
+  await tab.choose(zip(SHOP));
+  assert.deepEqual([tab.says(), tab.shows()], ['', ['question']]);
+  assert.equal(tab.el('name').textContent, 'shoes.zip', 'its field is empty');
 });
 
 test('files that do not stay there are not sent for ever', async () => {

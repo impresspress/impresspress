@@ -311,7 +311,7 @@ async fn a_publish_names_the_file_whose_content_is_damaged_and_changes_nothing()
         publish(&ctx, "site/index.html", PAGE, None).await;
         ctx.fail_next_storage_put_to("wafer-run/web", "site", "style.css", "no room");
         let unpublished = write(&ctx, "site/style.css", STYLE, None).await;
-        assert_eq!(unpublished.status, 500, "{}", body(&unpublished));
+        assert_eq!(unpublished.status, 507, "{}", body(&unpublished));
         let paths = ["index.html", "new.txt", "style.css"];
         let before = site(&ctx, &paths).await;
         damage(&ctx, STYLE, kind).await;

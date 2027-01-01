@@ -277,7 +277,7 @@ pub async fn handle_create(
 /// `GET /b/dev/api/reference` — the authoring guides: the one this crate
 /// ships for what the sandbox offers, and the site one the seed carried.
 pub async fn handle_reference(ctx: &dyn Context, shared: &DevShared) -> OutputStream {
-    let seed = match seed_info::read(ctx).await {
+    let seed = match seed_info::of_site_here(ctx).await {
         Ok(seed) => seed,
         Err(e) => return no_store_db_error_internal(e, "dev reference: seed info read"),
     };

@@ -1,11 +1,10 @@
 //! The single-row record of the site that this workspace holds and where it
 //! last went online from here (`impresspress__dev__project`).
 //!
-//! A site begins with the version that brought it: `started_at` is when that
-//! was made, and each version made before it is of another site. So going back
-//! to one of those begins anew, and what is known of one site is never taken
-//! for the other's. Versions have to be made one after the other for that,
-//! whatever a clock says (`super::generations::staged`).
+//! `started_at` is when the version was made that the site came with, and it
+//! begins anew whenever the version that goes live is of another site than the
+//! one before it (`super::generations::GenerationRow::brought_by`). So what is
+//! known of one site is never taken for the other's.
 //!
 //! Workspace only (`block-dev`): a site that runs elsewhere has the migration
 //! and never reads the row.
@@ -17,7 +16,6 @@ use wafer_block::{
 use wafer_core::clients::database as db;
 use wafer_run::{context::Context, ErrorCode, WaferError};
 
-use super::generations::{GenerationCause, GenerationRow};
 use crate::{
     blocks::dev::contracts::{Project, Publication, WentOnline},
     util::{json_map, to_wire_filters, RecordExt},
@@ -109,17 +107,6 @@ pub fn begin_op(started_at: &str) -> BatchWrite {
             "published_at": null,
         })),
     }
-}
-
-/// Whether `version` is of the site that is here. One whose time cannot be read
-/// is not, and neither is one that was to bring a whole site and never went
-/// live: nothing says which site that was.
-pub async fn has_version(ctx: &dyn Context, version: &GenerationRow) -> Result<bool, WaferError> {
-    if version.cause == GenerationCause::Rollback && version.activated_at.is_none() {
-        return Ok(false);
-    }
-    let began = moment(&read(ctx).await?.started_at);
-    Ok(began.is_some() && moment(&version.created_at) >= began)
 }
 
 /// Whether `now` takes the place of `last`. What a site says can come late or twice.

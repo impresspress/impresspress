@@ -435,6 +435,7 @@ mod tests {
                 id: super::super::repo::new_id(),
                 parent_id: None,
                 cause: failed.cause,
+                brought_by: None,
                 site_manifest_json: failed.site_manifest_json,
                 block_manifest_json: failed.block_manifest_json,
                 manifest_sha256: failed.manifest_sha256,

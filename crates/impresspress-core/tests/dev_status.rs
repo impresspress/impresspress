@@ -79,6 +79,7 @@ async fn active_generation_ctx(rebuilds: u64) -> (TestContext, String) {
             id: repo::new_id(),
             parent_id: None,
             cause: GenerationCause::BlockCompile,
+            brought_by: None,
             site_manifest_json: SITE_MANIFEST.to_string(),
             block_manifest_json: block_manifest(),
             manifest_sha256: "cc".to_string(),

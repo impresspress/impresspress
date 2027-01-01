@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { readdirSync } from 'node:fs';
+import { readFile, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { fileURLToPath } from 'node:url';
@@ -328,6 +329,12 @@ test('a download opens again as the same site', async ({ page, hasTouch }, testI
   await page.getByRole('link', { name: 'Open it here' }).click();
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Open a site here');
   const zip = testInfo.outputPath('site.zip');
+  // Once it is mended, the same file under the same name opens.
+  const mended = await readFile(zip);
+  await writeFile(zip, 'no zip');
+  await page.getByLabel('The zip of the site').setInputFiles(zip);
+  await expect(page.getByText('site.zip: This is not a zip.')).toBeVisible();
+  await writeFile(zip, mended);
   await chooseZip(page, zip);
   const question = page.getByRole('region', { name: 'Replace the site that is here?' });
   await expect(question).toContainText(`site.zip: ${downloaded.length} files, `);
@@ -343,11 +350,27 @@ test('a download opens again as the same site', async ({ page, hasTouch }, testI
     expect((await control.boundingBox())!.height).toBeGreaterThanOrEqual(hasTouch ? 44 : 24);
   }
 
+  // After an answer that stops it, the button has the focus again.
+  await page.evaluate(() => {
+    const { fetch } = window;
+    window.fetch = async () => {
+      window.fetch = fetch;
+      return new Response('{}', { status: 500 });
+    };
+  });
+  const replaceIt = page.getByRole('button', { name: 'Replace it' });
+  await replaceIt.click();
+  await expect(page.getByText('That did not work.')).toBeInViewport();
+  await expect(replaceIt).toBeFocused();
+
   await replaceTheSite(page);
   await page.getByRole('link', { name: 'Look at it' }).click();
   await expect(page.getByText(HOURS)).toBeVisible();
   await enter(page);
   expect(await files()).toEqual(downloaded);
+  // It is no example any more, and nobody is told to replace its pages.
+  await expect(page.getByText('What you can tell your agent')).toHaveCount(0);
+  expect((await run(page, 'dev_read_reference', {})).site_markdown).toBeNull();
 
   // The site that was there is one of the earlier versions.
   const { generations } = await run(page, 'dev_list_generations', {});

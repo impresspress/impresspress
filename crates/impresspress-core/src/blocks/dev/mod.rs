@@ -172,8 +172,8 @@ pub const ENTER_PATH: &str = "/b/dev/enter";
 /// rows have to come first, or the `Admin` prefix would claim them: the page
 /// whose whole purpose is to sign a visitor in would demand a session, and so
 /// would the script that the pages of the site ask for. The messages page, the
-/// one about going online and the one that opens a zip have rows for their own way back after a
-/// sign-in ([`workspace_route`]).
+/// one about going online and the one that opens a zip have rows for their own
+/// way back after a sign-in ([`workspace_route`]).
 ///
 /// A build without `block-dev` has no such list, and registers none of them.
 #[cfg(feature = "block-dev")]
@@ -662,6 +662,9 @@ pub(crate) fn no_store_error_status(
 /// [`no_store_error`] already documents.
 #[cfg(feature = "block-dev")]
 pub(crate) fn no_store_db_error(error: WaferError, not_found: &str, context: &str) -> OutputStream {
+    if let Some(answer) = no_store_storage_full(&error, context) {
+        return answer;
+    }
     seal_no_store(
         crate::blocks::crud::classify_db_error(error, Some(not_found), context),
         context,
@@ -674,10 +677,25 @@ pub(crate) fn no_store_db_error(error: WaferError, not_found: &str, context: &st
 /// itself names no generation of the caller's.
 #[cfg(feature = "block-dev")]
 pub(crate) fn no_store_db_error_internal(error: WaferError, context: &str) -> OutputStream {
+    if let Some(answer) = no_store_storage_full(&error, context) {
+        return answer;
+    }
     seal_no_store(
         crate::blocks::crud::classify_db_error(error, None, context),
         context,
     )
+}
+
+/// The answer where `error` says that what the sandbox is stored on is full: a
+/// `507`, because trying again does not help.
+#[cfg(feature = "block-dev")]
+fn no_store_storage_full(error: &WaferError, context: &str) -> Option<OutputStream> {
+    use wafer_block::wire::storage::STORAGE_FULL;
+    (error.detail_code() == Some(STORAGE_FULL)).then(|| {
+        tracing::warn!(context = %context, error = %error, "the storage is full");
+        let code = wafer_run::ErrorCode::ResourceExhausted;
+        no_store_error_status(code, 507, "The storage is full")
+    })
 }
 
 /// Seal a [`crate::blocks::crud::DbFailure`] as a `/b/dev` response.

@@ -30,10 +30,11 @@
 //!
 //! # Where it leads
 //!
-//! To the workspace, or to one of the places the bar over a site of pages has a
-//! link to ([`Place`]), or the one that opens a zip. `?to=` names the place and is no address, so
-//! nobody can send a visitor anywhere else with it. Whoever opens one of these
-//! without a session comes here first ([`page_for`]).
+//! To the workspace, to one of the places the bar over a site of pages has a
+//! link to, or to the page that opens a zip ([`Place`]). `?to=` names the place
+//! and is no address, so nobody can send a visitor anywhere else with it.
+//! Whoever opens one of these without a session comes here first
+//! ([`page_for`]).
 //!
 //! # When it does not work
 //!

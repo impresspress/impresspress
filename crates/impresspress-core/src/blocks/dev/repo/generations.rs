@@ -203,6 +203,9 @@ pub struct GenerationRow {
     pub status: GenerationStatus,
     /// What created it.
     pub cause: GenerationCause,
+    /// The generation that brought the site this one is of, or `None` for the
+    /// site that the workspace began with.
+    pub brought_by: Option<String>,
     /// Canonical JSON of the `site` half of the manifest (§11.3).
     pub site_manifest_json: String,
     /// Canonical JSON of the `blocks` half of the manifest (§11.3).
@@ -233,6 +236,9 @@ pub struct NewGeneration {
     pub parent_id: Option<String>,
     /// What created it.
     pub cause: GenerationCause,
+    /// See [`GenerationRow::brought_by`]: its own id where it brings another
+    /// site.
+    pub brought_by: Option<String>,
     /// Canonical JSON of the `site` half of the manifest.
     pub site_manifest_json: String,
     /// Canonical JSON of the `blocks` half of the manifest.
@@ -242,20 +248,18 @@ pub struct NewGeneration {
 }
 
 /// `new` as the ledger's next row, in [`GenerationStatus::Staged`] and stamped
-/// now, or right after `previous` where a clock that was set back says an
-/// earlier time than that one has. So what came first can be told from the
-/// times alone (`super::project`). Not stored yet: [`insert_op`] is the write
-/// that does.
-pub fn staged(new: &NewGeneration, previous: Option<&GenerationRow>) -> GenerationRow {
+/// now. Not stored yet: [`insert_op`] is the write that does.
+pub fn staged(new: &NewGeneration) -> GenerationRow {
     GenerationRow {
         id: new.id.clone(),
         parent_id: new.parent_id.clone(),
         status: GenerationStatus::Staged,
         cause: new.cause,
+        brought_by: new.brought_by.clone(),
         site_manifest_json: new.site_manifest_json.clone(),
         block_manifest_json: new.block_manifest_json.clone(),
         manifest_sha256: new.manifest_sha256.clone(),
-        created_at: super::now_after(previous.map(|row| row.created_at.as_str())),
+        created_at: super::now(),
         activated_at: None,
         failure_message: None,
     }
@@ -278,7 +282,7 @@ pub fn insert_op(row: &GenerationRow) -> BatchWrite {
 /// activation stages through `super::stage_activation`.
 #[cfg(any(test, feature = "test-support"))]
 pub async fn insert(ctx: &dyn Context, new: &NewGeneration) -> Result<GenerationRow, WaferError> {
-    let row = staged(new, None);
+    let row = staged(new);
     db::create(ctx, TABLE, columns(&row)).await?;
     Ok(row)
 }
@@ -290,6 +294,7 @@ fn columns(row: &GenerationRow) -> HashMap<String, serde_json::Value> {
         "parent_id": row.parent_id,
         "status": row.status.as_str(),
         "cause": row.cause.as_str(),
+        "brought_by": row.brought_by,
         "site_manifest_json": row.site_manifest_json,
         "block_manifest_json": row.block_manifest_json,
         "manifest_sha256": row.manifest_sha256,
@@ -667,6 +672,7 @@ fn decode(record: &db::Record) -> Result<GenerationRow, WaferError> {
             .ok_or_else(|| unknown_value("status", status_text))?,
         cause: GenerationCause::parse(cause_text)
             .ok_or_else(|| unknown_value("cause", cause_text))?,
+        brought_by: record.opt_str_field("brought_by"),
         site_manifest_json: super::json_text(record, "site_manifest_json"),
         block_manifest_json: super::json_text(record, "block_manifest_json"),
         manifest_sha256: record.str_field("manifest_sha256").to_string(),
@@ -722,6 +728,7 @@ mod tests {
             id: super::super::new_id(),
             parent_id: None,
             cause,
+            brought_by: None,
             site_manifest_json: SITE_MANIFEST.to_string(),
             block_manifest_json: BLOCK_MANIFEST.to_string(),
             manifest_sha256: "cc".to_string(),

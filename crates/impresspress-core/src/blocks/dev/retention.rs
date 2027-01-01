@@ -255,6 +255,7 @@ mod tests {
                 id,
                 parent_id: None,
                 cause: GenerationCause::SiteWrite,
+                brought_by: None,
                 site_manifest_json: generation::canonical_text(&manifest.site).expect("canonical"),
                 block_manifest_json: generation::canonical_text(&manifest.blocks)
                     .expect("canonical"),

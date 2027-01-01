@@ -13,6 +13,8 @@ of their site to them.
 
 A zip of a site, such as a download, only your user can open here: with "Open it
 here" in the workspace. It takes the place of the whole site that is here.
+`site_markdown` is null and `suggested_prompt` empty then: the pages are your
+user's own, and no example to replace.
 
 Write the site's files under `site/`, with `dev_write_files` or
 `dev_write_file`. Every write shows at `/` at once. Each file needs its

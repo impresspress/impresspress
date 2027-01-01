@@ -588,6 +588,7 @@ mod tests {
             parent_id: manifest.parent_id.clone(),
             status: repo::generations::GenerationStatus::Active,
             cause: repo::generations::GenerationCause::SiteWrite,
+            brought_by: None,
             site_manifest_json: canonical_text(&manifest.site).expect("site"),
             block_manifest_json: canonical_text(&manifest.blocks).expect("blocks"),
             manifest_sha256: manifest_sha256(manifest).expect("hash"),

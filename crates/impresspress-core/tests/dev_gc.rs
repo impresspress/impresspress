@@ -157,6 +157,7 @@ async fn stage_generation_of(
             id: id.clone(),
             parent_id: None,
             cause: GenerationCause::SiteWrite,
+            brought_by: None,
             site_manifest_json: generation::canonical_text(&manifest.site).expect("canonical"),
             block_manifest_json: generation::canonical_text(&manifest.blocks).expect("canonical"),
             manifest_sha256: generation::manifest_sha256(&manifest).expect("hash"),
@@ -507,7 +508,7 @@ async fn a_blob_whose_charge_was_lost_leaves_the_quota_exact_after_collection() 
         }),
     )
     .await;
-    assert_eq!(output_http_status(lost).await, 500);
+    assert_eq!(output_http_status(lost).await, 507);
     let (stored_bytes, _) = stored_blobs(&ctx).await;
     assert_eq!(
         stored_bytes,
@@ -1041,7 +1042,7 @@ async fn a_stage_whose_artifact_cannot_be_stored_leaves_no_build_row() {
         }),
     )
     .await;
-    assert_eq!(output_http_status(out).await, 500);
+    assert_eq!(output_http_status(out).await, 507);
 
     assert!(
         repo::builds::list_in_flight(&ctx)
@@ -1390,6 +1391,7 @@ async fn insert_unreadable_generation(ctx: &TestContext, status: GenerationStatu
             id: id.clone(),
             parent_id: None,
             cause: GenerationCause::BlockCompile,
+            brought_by: None,
             site_manifest_json: r#"{"files":[]}"#.to_string(),
             block_manifest_json: "not-json-at-all".to_string(),
             manifest_sha256: "cc".to_string(),

@@ -31,7 +31,7 @@ const NO_ROOM =
   'browser, or at your own site.';
 const NO_ANSWER =
   'That did not work. Press again. If it does not help, load this page again and choose the zip ' +
-  'once more.';
+  'once more. This device may also have no room left.';
 
 const takes = (limits) =>
   `In this browser a site has at most ${amountOf(limits)}. Your own site can take more: open the ` +
@@ -119,10 +119,12 @@ export function start(window) {
     refused.hidden = sentences.length === 0;
   }
 
-  function explain(error) {
+  /** Why the zip `file` is not opened. Its field is empty by then, so it is named. */
+  function explain(file, error) {
     if (!(error instanceof ZipRefused)) throw error;
     // A `bdi`, so that its letters move no others.
-    say(error.message, ...(error.path ? [' ', named('bdi', error.path)] : []));
+    const about = error.path ? [' ', named('bdi', error.path)] : [];
+    say(named('bdi', file.name), ': ', error.message, ...about);
   }
 
   async function read(file) {
@@ -164,15 +166,16 @@ export function start(window) {
     say();
     if (!file) return;
     say(READING);
-    let zip;
-    try {
-      zip = await read(file);
-    } catch (error) {
-      if (mine === reading) explain(error);
-      return;
-    }
+    const [zip, error] = await read(file).then(
+      (it) => [it],
+      (reason) => [null, reason],
+    );
     // Another one was chosen since.
-    if (mine === reading) askAbout(file, zip);
+    if (mine !== reading) return;
+    // So that the same file can be chosen again, once it was mended.
+    chosen.value = '';
+    if (zip) askAbout(file, zip);
+    else explain(file, error);
   });
 
   /** Send those of the files whose fingerprints are `missing`. */
@@ -227,7 +230,7 @@ export function start(window) {
       say(CHANGED);
     } else if (said?.error === 'refused') {
       question.hidden = true;
-      say(NOT_KEPT);
+      say(named('bdi', name.textContent), ': ', NOT_KEPT);
       list(said.refused);
     } else if (status === 401 || status === 403) {
       const link = named('a', SIGN_IN);
@@ -251,6 +254,8 @@ export function start(window) {
     }
     press.disabled = false;
     chosen.disabled = false;
+    // What is disabled loses the focus. The words stay in sight.
+    if (done.hidden) (question.hidden ? chosen : press).focus({ preventScroll: true });
   });
 
   if (!canReadZips()) {

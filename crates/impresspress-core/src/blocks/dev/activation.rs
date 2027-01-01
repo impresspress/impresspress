@@ -92,7 +92,7 @@ use std::{
 
 use futures::{channel::oneshot, lock::MutexGuard};
 use serde::{Deserialize, Serialize};
-use wafer_block::wire::database::BatchWrite;
+use wafer_block::wire::{database::BatchWrite, storage::STORAGE_FULL};
 use wafer_run::{context::Context, WaferError};
 #[cfg(feature = "block-dev")]
 use wafer_run::{ErrorCode, OutputStream};
@@ -164,6 +164,9 @@ pub enum ActivationError {
     /// The ledger, the journal, the workspace or the object store failed.
     /// `500`.
     Storage(String),
+    /// As [`Self::Storage`], because what the sandbox is stored on is full.
+    /// `507`.
+    Full(String),
 }
 
 impl ActivationError {
@@ -172,6 +175,7 @@ impl ActivationError {
         match self {
             Self::Validation(_) => 422,
             Self::Runtime(_) | Self::Storage(_) => 500,
+            Self::Full(_) => 507,
         }
     }
 
@@ -180,7 +184,7 @@ impl ActivationError {
     fn add(&mut self, note: String) {
         match self {
             Self::Validation(reasons) => reasons.push(note),
-            Self::Runtime(message) | Self::Storage(message) => {
+            Self::Runtime(message) | Self::Storage(message) | Self::Full(message) => {
                 message.push_str("; ");
                 message.push_str(&note);
             }
@@ -207,6 +211,7 @@ impl ActivationError {
         let code = match self {
             Self::Validation(_) => ErrorCode::InvalidArgument,
             Self::Runtime(_) | Self::Storage(_) => ErrorCode::Internal,
+            Self::Full(_) => ErrorCode::ResourceExhausted,
         };
         super::no_store_error_status(code, self.status(), &self.to_string())
     }
@@ -223,7 +228,9 @@ impl std::fmt::Display for ActivationError {
                 )
             }
             Self::Runtime(message) => write!(f, "the runtime could not be rebuilt: {message}"),
-            Self::Storage(message) => write!(f, "the activation could not be stored: {message}"),
+            Self::Storage(message) | Self::Full(message) => {
+                write!(f, "the activation could not be stored: {message}")
+            }
         }
     }
 }
@@ -233,7 +240,17 @@ pub(super) type WorkspaceGuard<'a> = MutexGuard<'a, ()>;
 
 /// Persistence failures all arrive the same way.
 fn storage_error(e: WaferError) -> ActivationError {
-    ActivationError::Storage(e.message)
+    if e.detail_code() == Some(STORAGE_FULL) {
+        ActivationError::Full(e.message)
+    } else {
+        ActivationError::Storage(e.message)
+    }
+}
+
+/// [`storage_error`] that says what was being done.
+fn failed_at(doing: &str, mut e: WaferError) -> ActivationError {
+    e.message = format!("{doing} failed: {}", e.message);
+    storage_error(e)
 }
 
 // ---------------------------------------------------------------------------
@@ -340,9 +357,8 @@ pub enum ActivationIntent {
     Rollback {
         /// The generation whose contents are being republished.
         target: GenerationManifest,
-        /// Its row, which says whether it is of the site that is here
-        /// ([`repo::project`]).
-        row: Box<GenerationRow>,
+        /// Which site it is of ([`GenerationRow::brought_by`]).
+        brought_by: Option<String>,
     },
     /// Publish `site`, which is another one, in the place of the workspace's,
     /// and keep whatever block set is live.
@@ -405,14 +421,14 @@ struct Composed {
     /// The rows to store with it: a seed's, and none for any other intent.
     rows: Vec<BatchWrite>,
     cause: GenerationCause,
-    /// Whether it brings another site than the one that is here.
-    begins: bool,
+    /// Which site it is of ([`GenerationRow::brought_by`]).
+    brought_by: Option<String>,
     /// Whether nobody may edit the workspace until it is live.
     holds: bool,
 }
 
-/// Resolve `intent`, asked for as `cause`, into what to stage, against the
-/// state that is current now.
+/// Resolve `intent`, asked for as `cause`, into what to stage as `id`, against
+/// the state that is current now.
 ///
 /// `held` is the caller's `DevShared::workspace_manifest` guard, which it
 /// keeps until the manifest's staged row is inserted — see
@@ -424,6 +440,7 @@ struct Composed {
 async fn compose(
     ctx: &dyn Context,
     held: &WorkspaceGuard<'_>,
+    id: &str,
     mut cause: GenerationCause,
     intent: ActivationIntent,
     previous: Option<&(GenerationRow, GenerationManifest)>,
@@ -431,7 +448,8 @@ async fn compose(
     let active_blocks =
         || previous.map_or_else(Vec::new, |(_row, manifest)| manifest.blocks.clone());
     let mut rows = Vec::new();
-    let (mut begins, mut holds) = (false, false);
+    let mut brought_by = previous.and_then(|(row, _manifest)| row.brought_by.clone());
+    let mut holds = false;
     let manifest = match intent {
         ActivationIntent::SiteOnly => {
             GenerationManifest::staged(workspace_site(ctx, held).await?, active_blocks())
@@ -443,17 +461,18 @@ async fn compose(
             };
             GenerationManifest::staged(site, blocks)
         }
-        ActivationIntent::Rollback { target, row } => {
-            begins = !repo::project::has_version(ctx, &row)
-                .await
-                .map_err(storage_error)?;
+        ActivationIntent::Rollback {
+            target,
+            brought_by: its,
+        } => {
+            brought_by = its;
             GenerationManifest::staged(target.site, target.blocks)
         }
         ActivationIntent::Replace { expected, site } => {
             let here = workspace_site(ctx, held).await?;
             let is_agreed = here == expected || here == site;
             if is_agreed {
-                begins = true;
+                brought_by = Some(id.to_string());
                 holds = true;
             } else {
                 cause = GenerationCause::SiteWrite;
@@ -465,6 +484,7 @@ async fn compose(
             rows: its_rows,
         } => {
             rows = its_rows;
+            brought_by = None;
             manifest
         }
     };
@@ -472,7 +492,7 @@ async fn compose(
         manifest,
         rows,
         cause,
-        begins,
+        brought_by,
         holds,
     })
 }
@@ -538,13 +558,13 @@ async fn compose(
 ///    lock is taken below it; nothing anywhere takes `compile` while holding
 ///    `workspace`, so `compile → workspace` is the only order that exists.
 /// 4. **No holder waits for anything but storage and the database.** This
-///    guard spans `settle`, `workspace::load` and
-///    `repo::stage_activation`; an edit's spans `settle` and its save; a
-///    rollback's the save of the manifest and the commit, and a failed run's
-///    what it takes to undo it; a replacement's all of its activation, which
-///    keeps the block set and so builds no runtime; the collector's its
-///    listing, its roots and its deletes. None of them takes another lock, asks for an activation
-///    or builds a runtime inside it.
+///    guard spans `settle`, `workspace::load` and `repo::stage_activation`;
+///    an edit's spans `settle` and its save; a rollback's the save of the
+///    manifest and the commit, and a failed run's what it takes to undo it; a
+///    replacement's all of its activation, which keeps the block set and so
+///    builds no runtime; the collector's its listing, its roots and its
+///    deletes. None of them takes another lock, asks for an activation or
+///    builds a runtime inside it.
 #[cfg(feature = "block-dev")]
 async fn workspace_site(
     ctx: &dyn Context,
@@ -788,22 +808,21 @@ async fn activate(
         .map_err(storage_error)?;
     let previous = load_previous(ctx, &state).await?;
     let state = settle(ctx, &composing, &state, previous.as_ref()).await?;
-    #[cfg(feature = "block-dev")]
-    let Composed {
-        mut manifest,
-        rows,
-        cause,
-        begins,
-        holds,
-    } = compose(ctx, &composing, cause, intent, previous.as_ref()).await?;
-    #[cfg(not(feature = "block-dev"))]
-    let (ActivationIntent::Seed { mut manifest, rows }, begins, holds) = (intent, false, false);
-
     // The id is minted here, not by the repo, because the manifest has to
     // carry it before it is hashed (design §11.3) — and the parent is
     // whatever is active *now*, which for a coalesced request is not what was
     // active when the caller made it.
     let id = repo::new_id();
+    #[cfg(feature = "block-dev")]
+    let Composed {
+        mut manifest,
+        rows,
+        cause,
+        brought_by,
+        holds,
+    } = compose(ctx, &composing, &id, cause, intent, previous.as_ref()).await?;
+    #[cfg(not(feature = "block-dev"))]
+    let (ActivationIntent::Seed { mut manifest, rows }, brought_by, holds) = (intent, None, false);
     manifest.identify(id.clone(), state.active_generation_id.clone());
 
     let row = repo::stage_activation(
@@ -812,13 +831,13 @@ async fn activate(
             id,
             parent_id: manifest.parent_id.clone(),
             cause,
+            brought_by,
             site_manifest_json: generation::canonical_text(&manifest.site)
                 .map_err(storage_error)?,
             block_manifest_json: generation::canonical_text(&manifest.blocks)
                 .map_err(storage_error)?,
             manifest_sha256: generation::manifest_sha256(&manifest).map_err(storage_error)?,
         },
-        previous.as_ref().map(|(row, _)| row),
         &state,
         rows,
     )
@@ -853,7 +872,6 @@ async fn activate(
             manifest: &manifest,
             previous: previous.as_ref(),
             state: &state,
-            begins,
         },
         held,
         live_site,
@@ -876,8 +894,6 @@ struct Staged<'a> {
     previous: Option<&'a (GenerationRow, GenerationManifest)>,
     /// The journal as it was before this activation wrote to it.
     state: &'a RuntimeState,
-    /// Whether another site is here from its commit on ([`repo::project`]).
-    begins: bool,
 }
 
 impl Staged<'_> {
@@ -890,6 +906,13 @@ impl Staged<'_> {
     /// journal at rest.
     fn resumes(&self) -> bool {
         self.state.desired_generation_id.is_some()
+    }
+
+    /// Whether another site is here from its commit on ([`repo::project`]).
+    #[cfg(feature = "block-dev")]
+    fn begins(&self) -> bool {
+        let before = self.previous.and_then(|(row, _)| row.brought_by.as_ref());
+        before != self.row.brought_by.as_ref()
     }
 }
 
@@ -1040,7 +1063,6 @@ impl<'a> Run<'a> {
             manifest,
             previous,
             state,
-            begins,
         } = self.staged;
         let previous_manifest = previous.map(|(_, manifest)| manifest);
 
@@ -1115,9 +1137,7 @@ impl<'a> Run<'a> {
         };
         let published = publish_site(self.ctx, in_folder.as_ref(), &manifest.site)
             .await
-            .map_err(|e| {
-                ActivationError::Storage(format!("publishing the site failed: {}", e.message))
-            })?;
+            .map_err(|e| failed_at("publishing the site", e))?;
         progress.record(
             ActivationPhase::Publishing,
             format!("{written} written, {} removed", diff.removed_paths.len()),
@@ -1127,9 +1147,9 @@ impl<'a> Run<'a> {
         // Asked of the row and not of the intent, which boot does not have.
         #[cfg(feature = "block-dev")]
         if row.cause == GenerationCause::Rollback {
-            self.adopt_site().await.map_err(|e| {
-                ActivationError::Storage(format!("updating the workspace failed: {}", e.message))
-            })?;
+            self.adopt_site()
+                .await
+                .map_err(|e| failed_at("updating the workspace", e))?;
         }
 
         // --- Commit --------------------------------------------------------
@@ -1142,11 +1162,9 @@ impl<'a> Run<'a> {
         // In the same batch, so that no site is ever online here with the
         // address of another.
         #[cfg(feature = "block-dev")]
-        if begins {
+        if self.staged.begins() {
             also.push(repo::project::begin_op(&row.created_at));
         }
-        #[cfg(not(feature = "block-dev"))]
-        let _ = begins;
         repo::commit_activation(
             self.ctx,
             &row.id,
@@ -1263,10 +1281,11 @@ impl<'a> Run<'a> {
     /// site it replaced would be undone by the very next keystroke.
     ///
     /// The lock is taken here, unless a replacement has it already, and held
-    /// until the run ends. Every file mutation is a read-modify-write of the whole manifest under the same lock, so none
-    /// of them can build on the adopted site before the rollback is live, or
-    /// be lost when the manifest kept here goes back. It cannot deadlock with
-    /// the queue this runs under: `workspace_site` carries the argument.
+    /// until the run ends. Every file mutation is a read-modify-write of the
+    /// whole manifest under the same lock, so none of them can build on the
+    /// adopted site before the rollback is live, or be lost when the manifest
+    /// kept here goes back. It cannot deadlock with the queue this runs under:
+    /// `workspace_site` carries the argument.
     #[cfg(feature = "block-dev")]
     async fn adopt_site(&mut self) -> Result<(), WaferError> {
         if self.held.is_none() {
@@ -1442,8 +1461,6 @@ async fn settle(
                 manifest,
                 previous,
                 state,
-                // It does not go live.
-                begins: false,
             };
             let undone = undo(ctx, held, staged, Changed::default()).await;
             let reason = match (&row.failure_message, &undone) {
@@ -1739,9 +1756,6 @@ pub async fn converge_on_boot(
                         manifest: &manifest,
                         previous: previous.as_ref(),
                         state: &state,
-                        // Nothing says any more which site it was to bring.
-                        // At most one that is the same is asked about again.
-                        begins: row.cause == GenerationCause::Rollback,
                     },
                     None,
                     None,

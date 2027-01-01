@@ -159,10 +159,12 @@ own.
   link to it, the bar does not. The page reads the zip and says what is in it. After a yes it
   sends each file that is missing with `POST /b/dev/api/site/files/{sha256}` and the list
   with `POST /b/dev/api/site/replace`, which puts all of it in place as one generation, with
-  the cause `rollback`, or none of it. With that another site begins, in
-  `impresspress__dev__project`: `started_at` is when its generation was made, and nothing says
-  where it is online. So does a rollback to a generation from before `started_at`. No tool
-  does any of this.
+  the cause `rollback`, or none of it. Each generation says which site it is of
+  (`brought_by`), so another site begins with that one, and with a rollback to a generation
+  of another site. Then `impresspress__dev__project` has no address, and its `started_at` is
+  when that generation was made. What the seed said of its example (`suggested_prompt`,
+  `site_markdown`, `template`) is left out while another site is here. No tool does any of
+  this.
 - **It holds the site to the policy for a site of pages.** So far the sandbox
   is the one place that applies it. Every answer of the site carries it as a
   second `Content-Security-Policy` beside the general one, and a browser

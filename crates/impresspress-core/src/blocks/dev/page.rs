@@ -53,7 +53,7 @@ use crate::{
 
 /// Serve the workspace document, as the sandbox's offer has it.
 pub async fn handle(ctx: &dyn Context, shared: &DevShared, msg: &Message) -> OutputStream {
-    let seed = match seed_info::read(ctx).await {
+    let seed = match seed_info::of_site_here(ctx).await {
         Ok(seed) => seed,
         Err(e) => {
             return super::no_store_db_error_internal(e, "workspace page: seed info read failed")

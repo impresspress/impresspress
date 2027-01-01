@@ -77,8 +77,12 @@ async fn build(ctx: &dyn Context, shared: &DevShared) -> Result<StatusResponse, 
         // sandbox that says why and one that does not.
         seed_error: seed::last_failure(ctx).await?,
         // One indexed singleton read per poll, like seed_error, projected to
-        // the `template` column so the poll never drags the guide along.
-        template: seed_info::template(ctx).await?,
+        // the `template` column so the poll never drags the guide along. As
+        // `seed_info::of_site_here` has it: not while another site is here.
+        template: match &active {
+            Some((row, _manifest)) if row.brought_by.is_some() => None,
+            _ => seed_info::template(ctx).await?,
+        },
     })
 }
 

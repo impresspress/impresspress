@@ -1,7 +1,7 @@
 //! The `/b/dev` page's own static assets — its script, its stylesheet and the
 //! compiler adapter that script imports — the scripts of the pages with a site's
-//! messages, about going online and for opening a zip, and the script of the bar over a site of
-//! pages.
+//! messages, about going online and for opening a zip, and the script of the bar
+//! over a site of pages.
 //!
 //! They live with the block rather than in [`crate::ui::assets`] because they
 //! are the sandbox's, not the admin chrome's: a build without `block-dev`

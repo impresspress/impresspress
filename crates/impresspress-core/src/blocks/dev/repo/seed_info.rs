@@ -70,6 +70,17 @@ pub async fn read(ctx: &dyn Context) -> Result<Option<SeedInfo>, WaferError> {
     }))
 }
 
+/// [`read`], while the site that the workspace began with is here. What the seed
+/// said is about that one, and not about another that took its place.
+#[cfg(feature = "block-dev")]
+pub async fn of_site_here(ctx: &dyn Context) -> Result<Option<SeedInfo>, WaferError> {
+    let live = super::generations::find_active(ctx).await?;
+    if live.is_some_and(|row| row.brought_by.is_some()) {
+        return Ok(None);
+    }
+    read(ctx).await
+}
+
 /// The seeding template's name, or `None` until an import has written it.
 ///
 /// Reads only the `template` column: the status poll calls this a few times

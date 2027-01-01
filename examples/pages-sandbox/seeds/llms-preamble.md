@@ -67,3 +67,6 @@ A site is made of pages, styles, pictures, fonts and PDF files: up to 100 files,
 512 KB each, 10 MB in all. No scripts of your own run in it.
 
 The rest is about the example site (`site_markdown` in `dev_read_reference`).
+Did your user open another site here, from a zip? Then `site_markdown` is null,
+and none of the rest is about what is here: the pages are your user's own, and no
+example to replace.

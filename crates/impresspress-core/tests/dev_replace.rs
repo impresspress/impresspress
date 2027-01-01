@@ -9,7 +9,7 @@ use impresspress_core::{
     blocks::dev::{
         activation, blobs,
         offer::SITE,
-        repo::generations,
+        repo::{generations, seed_info},
         test_support::{dev_get, dev_post, FakeControl},
         tools::SELECTIONS,
         Offer,
@@ -597,28 +597,128 @@ async fn going_back_within_the_new_site_keeps_address_and_version() {
     assert_eq!(project(&ctx).await, published);
 }
 
-/// The clock of a computer can be set back. What came first is told apart all
-/// the same.
+/// The clock of a computer can be set back. Which site a version is of is told
+/// apart all the same, also where a version came after the live one and failed.
 #[tokio::test]
 async fn a_clock_that_is_set_back_does_not_hide_which_site_came_first() {
     let ctx = workspace().await;
-    let bread = versions(&ctx).await[0].clone();
-    let id = id_of(&bread);
-    let in_the_future = "2100-01-01T00:00:00+00:00";
-    let row = wafer_block::wire::database::BatchWrite::Update {
-        collection: generations::TABLE.to_string(),
-        id: id.clone(),
-        data: [("created_at".to_string(), json!(in_the_future))].into(),
-    };
-    wafer_core::clients::database::batch(&ctx, vec![row])
-        .await
-        .expect("set the clock back");
+    went_online(&ctx, BAKERY, 3).await;
+    let live = newest(&ctx).await;
+    ctx.fail_next_storage_put_to("wafer-run/web", "site", "new.html", "broken");
+    let file = json!({"path": "site/new.html", "content": "new", "expected_sha256": null});
+    let (status, _) = answer(dev_post(&ctx, "/b/dev/api/files/write", file).await).await;
+    assert_eq!(status, 507);
+    let failed = versions(&ctx).await[0].clone();
+    assert_eq!(failed["status"], "failed", "{failed}");
+    let failed = id_of(&failed);
+    for (id, made) in [
+        (&live, "2100-01-01T12:00:00Z"),
+        (&failed, "2100-01-01T12:05:00Z"),
+    ] {
+        let row = wafer_block::wire::database::BatchWrite::Update {
+            collection: generations::TABLE.to_string(),
+            id: id.clone(),
+            data: [("created_at".to_string(), json!(made))].into(),
+        };
+        wafer_core::clients::database::batch(&ctx, vec![row])
+            .await
+            .expect("set the clock back");
+    }
 
+    for earlier in [live, failed] {
+        open(&ctx, SHOES).await;
+        went_online(&ctx, "https://shoes.example", 1).await;
+        assert_eq!(go_back(&ctx, &earlier).await, 200);
+        assert_eq!(project(&ctx).await["online"], Value::Null, "{earlier}");
+    }
+}
+
+/// What came with the workspace is about the example in it, and not about what
+/// somebody brought. It is there again with each version of the example.
+#[tokio::test]
+async fn what_is_said_of_the_example_is_not_said_of_another_site() {
+    let ctx = workspace().await;
+    let seed = seed_info::SeedInfo {
+        template: "bakery".into(),
+        suggested_prompt: "Make it mine.".into(),
+        guide_markdown: "# Your example site".into(),
+        llms_text: None,
+    };
+    seed_info::write(&ctx, &seed).await.expect("a seed");
+    let said = || async {
+        let reference = output_json(dev_get(&ctx, "/b/dev/api/reference").await).await;
+        let status = output_json(dev_get(&ctx, "/b/dev/api/status").await).await;
+        let page = output_html(dev_get(&ctx, "/b/dev").await).await;
+        (
+            reference["site_markdown"].clone(),
+            reference["suggested_prompt"].clone(),
+            [reference["template"].clone(), status["template"].clone()],
+            [
+                "Make it mine.",
+                "What you can tell your agent",
+                "site_markdown",
+            ]
+            .map(|it| page.contains(it)),
+        )
+    };
+    let of_the_example = (
+        json!("# Your example site"),
+        json!("Make it mine."),
+        [json!("bakery"), json!("bakery")],
+        [true; 3],
+    );
+    let of_another = (
+        Value::Null,
+        json!(""),
+        [Value::Null, Value::Null],
+        [false; 3],
+    );
+
+    assert_eq!(said().await, of_the_example);
+    let bread = newest(&ctx).await;
     open(&ctx, SHOES).await;
-    went_online(&ctx, "https://shoes.example", 1).await;
-    assert_eq!(go_back(&ctx, &id).await, 200);
-    assert_holds(&ctx, BREAD).await;
-    assert_eq!(project(&ctx).await["online"], Value::Null);
+    assert_eq!(said().await, of_another);
+    write(&ctx, "new.html", "new", None).await;
+    assert_eq!(said().await, of_another, "after a change of it, too");
+    let shoes = newest(&ctx).await;
+    assert_eq!(go_back(&ctx, &bread).await, 200);
+    assert_eq!(said().await, of_the_example);
+    write(&ctx, "new.html", "new", None).await;
+    assert_eq!(said().await, of_the_example);
+    assert_eq!(go_back(&ctx, &shoes).await, 200);
+    assert_eq!(said().await, of_another);
+}
+
+/// Trying again does not help there, so the answer is another than for what may
+/// work the next time.
+#[tokio::test]
+async fn a_device_without_room_is_said_to_have_none() {
+    let ctx = workspace().await;
+    ctx.fill_storage_after(0, "disk is full");
+    assert_eq!(put(&ctx, &sha_of("x"), b"x").await.0, 507);
+
+    for folder in ["workspace", "site"] {
+        let ctx = workspace().await;
+        put_all(&ctx, SHOES).await;
+        let asked = here(&ctx).await;
+        match folder {
+            "site" => {
+                ctx.fail_next_storage_put_to("wafer-run/web", "site", "index.html", "disk is full")
+            }
+            _ => ctx.fail_next_storage_put_to(
+                "impresspress/dev",
+                "",
+                "workspace.json",
+                "disk is full",
+            ),
+        }
+        assert_eq!(
+            replace(&ctx, &asked, listed(SHOES)).await.0,
+            507,
+            "{folder}"
+        );
+        assert_holds(&ctx, BREAD).await;
+    }
 }
 
 /// A replacement that does not go live changes nothing, and what is known of
@@ -630,7 +730,7 @@ async fn a_replacement_that_fails_keeps_site_address_and_version() {
     put_all(&ctx, SHOES).await;
     let asked = here(&ctx).await;
     ctx.fail_next_storage_put_to("impresspress/dev", "", "workspace.json", "disk is full");
-    assert_eq!(replace(&ctx, &asked, listed(SHOES)).await.0, 500);
+    assert_eq!(replace(&ctx, &asked, listed(SHOES)).await.0, 507);
     assert_holds(&ctx, BREAD).await;
     assert_eq!(project(&ctx).await, published);
     assert_eq!(replace(&ctx, &asked, listed(SHOES)).await.0, 200);
@@ -645,7 +745,7 @@ async fn going_to_a_replacement_that_failed_forgets_address_and_version() {
     put_all(&ctx, SHOES).await;
     let asked = here(&ctx).await;
     ctx.fail_next_storage_put_to("impresspress/dev", "", "workspace.json", "disk is full");
-    assert_eq!(replace(&ctx, &asked, listed(SHOES)).await.0, 500);
+    assert_eq!(replace(&ctx, &asked, listed(SHOES)).await.0, 507);
     let failed = newest(&ctx).await;
     assert_eq!(go_back(&ctx, &failed).await, 200);
     assert_holds(&ctx, SHOES).await;

@@ -9553,7 +9553,7 @@
             "type": "object"
           },
           "template": {
-            "description": "The template this sandbox was seeded from, or null when the seed\ncarried no sandbox block. What an agent reads to know which guide\n`dev_read_reference.site_markdown` will be.",
+            "description": "The template this sandbox was seeded from, or null when the seed\ncarried no sandbox block and while another site is here. What an agent\nreads to know which guide `dev_read_reference.site_markdown` will be.",
             "type": [
               "string",
               "null"
@@ -11710,18 +11710,18 @@
             "type": "string"
           },
           "site_markdown": {
-            "description": "The guide of the site this sandbox started with, as Markdown: the CSS\nframework it ships, the page skeleton, what a write refuses, and,\nwhere there is a shop, the storefront element and the catalog API.\nRead it before writing under `site/`. Null when the seed carried none.",
+            "description": "The guide of the site this sandbox started with, as Markdown: the CSS\nframework it ships, the page skeleton, what a write refuses, and,\nwhere there is a shop, the storefront element and the catalog API.\nRead it before writing under `site/`. Null when the seed carried none\nand while another site is here.",
             "type": [
               "string",
               "null"
             ]
           },
           "suggested_prompt": {
-            "description": "The task this template was designed to walk an agent through, as the\nworkspace page suggests it. Empty when the template suggests none or\nthe sandbox carries no seed.",
+            "description": "The task this template was designed to walk an agent through, as the\nworkspace page suggests it. Empty when the template suggests none,\nthe sandbox carries no seed, or another site is here.",
             "type": "string"
           },
           "template": {
-            "description": "The template this sandbox was seeded from (`dev_status.template`), or\nnull when the seed carried no sandbox block.",
+            "description": "The template this sandbox was seeded from (`dev_status.template`), or\nnull when the seed carried no sandbox block and while another site is\nhere.",
             "type": [
               "string",
               "null"

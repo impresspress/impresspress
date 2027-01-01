@@ -36,8 +36,12 @@ it online" link to it.
   online after that, the site asks for the tick "Replace the whole site".
 - `dev_list_generations` lists such a version with the `cause` `rollback`. No tool opens a
   zip.
+- The prompt and the guide of the example are left out while another site is there, in the
+  workspace and in `dev_read_reference`. They are back with a version of the example.
+- When the device has no room left, the workspace answers 507, which was 500.
 
-**Who has to act.** Nobody.
+**Who has to act.** Nobody. The migration `dev/008_brought_by` adds a column to
+`impresspress__dev__generations`.
 
 ### "Publish the change": a site that is online is changed without replacing it
 
