@@ -161,10 +161,8 @@ export async function start(window) {
   // The way in can be found in another tab, on a phone too.
   document.addEventListener('visibilitychange', goOn);
   window.addEventListener('focus', goOn);
-  if (window.isSecureContext) {
-    pages.expect();
-    workspace.listen();
-  }
+  if (window.isSecureContext) pages.expect();
+  workspace.listen();
   await open();
 
   /** Show the state `name`. */

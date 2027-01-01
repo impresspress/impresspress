@@ -3505,18 +3505,20 @@ export interface paths {
                              * @description The guide of the site this sandbox started with, as Markdown: the CSS
                              *     framework it ships, the page skeleton, what a write refuses, and,
                              *     where there is a shop, the storefront element and the catalog API.
-                             *     Read it before writing under `site/`. Null when the seed carried none.
+                             *     Read it before writing under `site/`. Null when the seed carried none
+                             *     and while another site is here.
                              */
                             site_markdown: string | null;
                             /**
                              * @description The task this template was designed to walk an agent through, as the
-                             *     workspace page suggests it. Empty when the template suggests none or
-                             *     the sandbox carries no seed.
+                             *     workspace page suggests it. Empty when the template suggests none,
+                             *     the sandbox carries no seed, or another site is here.
                              */
                             suggested_prompt: string;
                             /**
                              * @description The template this sandbox was seeded from (`dev_status.template`), or
-                             *     null when the seed carried no sandbox block.
+                             *     null when the seed carried no sandbox block and while another site is
+                             *     here.
                              */
                             template: string | null;
                             /**
@@ -3662,6 +3664,23 @@ export interface paths {
                              */
                             offer: string;
                             /**
+                             * @description Where the site is online, when it is the real one of your user: then
+                             *     change only what they ask for. They put each change online themselves, on
+                             *     the page `/b/dev/online` with "Publish the change". Null while nothing of it
+                             *     is online.
+                             */
+                            online: {
+                                /** @description The address of that site. */
+                                address: string;
+                                /** @description When that was, as the site says it. */
+                                published_at: string;
+                                /**
+                                 * Format: int64
+                                 * @description The number that the site gave the version.
+                                 */
+                                version: number;
+                            } | null;
+                            /**
                              * Format: uint64
                              * @description Bumped on every runtime rebuild; the page refreshes tool registrations
                              *     when it changes.
@@ -3713,8 +3732,8 @@ export interface paths {
                             };
                             /**
                              * @description The template this sandbox was seeded from, or null when the seed
-                             *     carried no sandbox block. What an agent reads to know which guide
-                             *     `dev_read_reference.site_markdown` will be.
+                             *     carried no sandbox block and while another site is here. What an agent
+                             *     reads to know which guide `dev_read_reference.site_markdown` will be.
                              */
                             template: string | null;
                             /**

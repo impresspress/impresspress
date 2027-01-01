@@ -529,6 +529,23 @@ async fn came_with(ctx: &TestContext, site: &[(&str, &[u8])]) {
         .expect("the site goes live");
 }
 
+/// Whoever brings a site here to change it is not warned about the example that a
+/// workspace begins with, but about the first change of it.
+#[tokio::test]
+async fn the_example_is_nobodys_work() {
+    let ctx = sandbox(Offer::Pages).await;
+    came_with(&ctx, &[("index.html", b"<h1>Example</h1>")]).await;
+    let warns = || async {
+        output_html(dev_get(&ctx, "/b/dev/change").await)
+            .await
+            .contains("data-unpublished=\"true\"")
+    };
+    assert!(!warns().await);
+    let written = write(&ctx, "site/mine.html", "<h1>Mine</h1>").await;
+    assert_eq!(written.status, 200, "{}", body(&written));
+    assert!(warns().await);
+}
+
 // ---------------------------------------------------------------------------
 // How much is kept
 // ---------------------------------------------------------------------------

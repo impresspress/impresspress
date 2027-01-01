@@ -456,8 +456,8 @@ fn pages_body(seed: Option<&SeedInfo>, online: Option<&str>) -> Markup {
                     }
                     li {
                         strong { "With an agent: " }
-                        "the site is in this browser only, so the agent has to work in this same \
-                         browser. Let it open " code { (super::ENTER_PATH) } " on this site, and \
+                        "what is changed here is in this browser only, so the agent has to work \
+                         in this same browser. Let it open " code { (super::ENTER_PATH) } " on this site, and \
                          tell it what "
                         @if online.is_some() { "to change." } @else { "the site is for." }
                     }
