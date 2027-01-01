@@ -189,10 +189,13 @@ pub async fn handle_rollback(
 
     // Read and held in one go, so that no change can take its room before the
     // new generation names the same content.
-    let (target, _held) = {
+    let (target, brought_by, _held) = {
         let _serialized = shared.workspace_manifest.lock().await;
         match readable(ctx, &id, "dev generation rollback").await {
-            Ok((row, manifest)) => (manifest, shared.reading.hold(&row.id)),
+            Ok((row, manifest)) => {
+                let held = shared.reading.hold(&row.id);
+                (manifest, row.brought_by, held)
+            }
             Err(refusal) => return refusal,
         }
     };
@@ -203,9 +206,7 @@ pub async fn handle_rollback(
     // the lookup above (which is what answers the `404`) and the dequeue. The
     // new id and parent are assigned inside the queue, which is what keeps the
     // history a straight line.
-    let intent = ActivationIntent::Rollback {
-        target: target.clone(),
-    };
+    let intent = ActivationIntent::Rollback { target, brought_by };
     // A rollback replaces the whole block set, exactly as a compile or a
     // removal does — so it takes the same lock, for the same reason. Without
     // it, a compile that read the active block set just before this rollback

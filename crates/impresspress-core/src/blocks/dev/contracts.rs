@@ -61,8 +61,8 @@ pub struct StatusResponse {
     /// refused import again, until the sandbox is in use.
     pub seed_error: Option<String>,
     /// The template this sandbox was seeded from, or null when the seed
-    /// carried no sandbox block. What an agent reads to know which guide
-    /// `dev_read_reference.site_markdown` will be.
+    /// carried no sandbox block and while another site is here. What an agent
+    /// reads to know which guide `dev_read_reference.site_markdown` will be.
     pub template: Option<String>,
 }
 
@@ -614,16 +614,18 @@ pub struct ReferenceResponse {
     /// kept, how much of them, and what a page may load.
     pub markdown: String,
     /// The template this sandbox was seeded from (`dev_status.template`), or
-    /// null when the seed carried no sandbox block.
+    /// null when the seed carried no sandbox block and while another site is
+    /// here.
     pub template: Option<String>,
     /// The task this template was designed to walk an agent through, as the
-    /// workspace page suggests it. Empty when the template suggests none or
-    /// the sandbox carries no seed.
+    /// workspace page suggests it. Empty when the template suggests none,
+    /// the sandbox carries no seed, or another site is here.
     pub suggested_prompt: String,
     /// The guide of the site this sandbox started with, as Markdown: the CSS
     /// framework it ships, the page skeleton, what a write refuses, and,
     /// where there is a shop, the storefront element and the catalog API.
-    /// Read it before writing under `site/`. Null when the seed carried none.
+    /// Read it before writing under `site/`. Null when the seed carried none
+    /// and while another site is here.
     pub site_markdown: Option<String>,
 }
 
@@ -790,6 +792,29 @@ pub struct Publication {
     pub version: i64,
     /// When that was, as the site says it.
     pub published_at: String,
+}
+
+/// Body of `POST /b/dev/api/site/replace`.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReplaceSiteRequest {
+    /// Which site may be replaced: the fingerprint that the page `/b/dev/open`
+    /// had of it when your user said yes.
+    pub expected_site_sha256: String,
+    /// Every file of the site that takes its place.
+    pub files: Vec<NewSiteFile>,
+}
+
+/// One file of a site that takes the place of the one that is here.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NewSiteFile {
+    /// Where the file is in the site, such as `index.html`.
+    pub path: String,
+    /// The SHA-256 under which its content was stored.
+    pub sha256: String,
+    /// Size in bytes.
+    pub size: u64,
 }
 
 /// What was counted about the site as it is now.

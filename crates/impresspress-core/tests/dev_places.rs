@@ -301,7 +301,8 @@ async fn whoever_comes_from_another_device_is_told_to_take_their_zip() {
     }
     let step = "3. Bring your site thereDid you make your site on another device, such as your \
                 phone? Then this browser does not have it. Take the zip that you brought, as it \
-                says below.The address of your site";
+                says below. Or open it here, to go on with it in this browser.The address of your \
+                site";
     assert!(page.contains(step), "{page}");
     let next = places(&ctx).await["places"][0]["next"]
         .as_str()

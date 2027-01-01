@@ -154,6 +154,18 @@ own.
   version, is a row of the workspace (`impresspress__dev__project`): the page reads it
   with `GET /b/dev/api/project` and writes it with `PATCH`, and no tool does. The page leads to the packages
   of the latest release and to the instructions on `https://impresspress.org`.
+- **It opens a zip of a site**, at `/b/dev/open`: a download, or the zip of a site that
+  runs with `impresspress site`. The workspace, its download and the page about going online
+  link to it, the bar does not. The page reads the zip and says what is in it. After a yes it
+  sends each file that is missing with `POST /b/dev/api/site/files/{sha256}` and the list
+  with `POST /b/dev/api/site/replace`, which puts all of it in place as one generation, with
+  the cause `rollback`, or none of it. Each generation says which site it is of
+  (`brought_by`), so another site begins with that one, and with a rollback to a generation
+  of another site. So it does when the generation that was live cannot be read any more:
+  nothing says then which site that was. Then `impresspress__dev__project` has no address,
+  and its `started_at` is when that generation was made. What the seed said of its example
+  (`suggested_prompt`, `site_markdown`, `template`) is left out while another site is here.
+  No tool does any of this.
 - **It holds the site to the policy for a site of pages.** So far the sandbox
   is the one place that applies it. Every answer of the site carries it as a
   second `Content-Security-Policy` beside the general one, and a browser

@@ -53,7 +53,7 @@ use crate::{
 
 /// Serve the workspace document, as the sandbox's offer has it.
 pub async fn handle(ctx: &dyn Context, shared: &DevShared, msg: &Message) -> OutputStream {
-    let seed = match seed_info::read(ctx).await {
+    let seed = match seed_info::of_site_here(ctx).await {
         Ok(seed) => seed,
         Err(e) => {
             return super::no_store_db_error_internal(e, "workspace page: seed info read failed")
@@ -436,6 +436,11 @@ fn pages_body(seed: Option<&SeedInfo>) -> Markup {
                          tell it what the site is for."
                     }
                     li {
+                        strong { "With a zip: " }
+                        "do you have a site already that you downloaded? "
+                        a href=(super::open::PATH) { "Open it here" } "."
+                    }
+                    li {
                         strong { "What visitors wrote " }
                         "with the contact form is under "
                         a href=(super::messages::PATH) { "Messages" } "."
@@ -486,7 +491,8 @@ fn pages_body(seed: Option<&SeedInfo>) -> Markup {
                 }
                 p #dev-download-status role="status" {}
                 p {
-                    "Keep the zip as it is if you want to open it on your own server later."
+                    "Keep the zip as it is if you want to open it later, on your own server or "
+                    a href=(super::open::PATH) { "here" } "."
                 }
             }).id(DOWNLOAD_PANE_ID).render())
             (Card::titled("Log", html! {
@@ -668,6 +674,16 @@ pub fn handle_online_script(msg: &Message) -> OutputStream {
         source.as_bytes(),
         "application/javascript; charset=utf-8",
         hash,
+    )
+}
+
+/// Serve [`super::open::SCRIPT_PATH`].
+pub fn handle_open_script(msg: &Message) -> OutputStream {
+    asset(
+        msg,
+        assets::open_js().as_bytes(),
+        "application/javascript; charset=utf-8",
+        assets::open_js_hash(),
     )
 }
 

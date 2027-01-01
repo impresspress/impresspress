@@ -72,9 +72,11 @@ export function canReadZips() {
  *   `null`,
  * - `messages`, those that the site took, or `null`.
  *
+ * `takes` says what fits, for whoever chose a zip with more.
+ *
  * Throws [`ZipRefused`] for a zip that cannot be opened.
  */
-export async function readZip(file, limits) {
+export async function readZip(file, limits, takes = yourSiteTakes) {
   if (file.size > limits.max_site_bytes + MOST_MESSAGE_BYTES + MOST_OTHER_BYTES) {
     throw new ZipRefused(`This file is too large. ${takes(limits)}`);
   }
@@ -100,7 +102,7 @@ export async function readZip(file, limits) {
     entry,
     path: entry.name.slice(about?.pages.length ?? 0),
   }));
-  isWithin(files, limits);
+  isWithin(files, limits, takes);
   const taken = [];
   for (const { entry, path } of files) taken.push({ path, bytes: await unpack(entry, buffer) });
   return {
@@ -110,12 +112,17 @@ export async function readZip(file, limits) {
   };
 }
 
-function takes({ max_files, max_site_bytes }) {
-  return `Your site takes up to ${max_files.toLocaleString()} files with ${max_site_bytes / MB} MB together.`;
+/** How much fits, as `100 files with 10 MB together`. */
+export function amountOf({ max_files, max_site_bytes }) {
+  return `${max_files.toLocaleString()} files with ${max_site_bytes / MB} MB together`;
+}
+
+function yourSiteTakes(limits) {
+  return `Your site takes up to ${amountOf(limits)}.`;
 }
 
 /** Refuse `files` that are none for a site, or more than it takes. */
-function isWithin(files, limits) {
+function isWithin(files, limits, takes) {
   if (files.length === 0) throw new ZipRefused(NO_FILES);
   if (files.length > limits.max_files) {
     const count = files.length.toLocaleString();

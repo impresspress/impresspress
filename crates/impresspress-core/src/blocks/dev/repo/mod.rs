@@ -99,8 +99,8 @@ async fn send(
 /// Make generation `id` the live one: its row is `Active` as of `now`, the row
 /// it replaces is `Superseded`, and the journal names it as active with
 /// nothing in flight. `also` is what else changes when it goes live: for a
-/// seed, what was recorded about it is deleted, and nothing for every other
-/// generation.
+/// seed, what was recorded about it is deleted, and for one that brings another
+/// site, the project begins anew.
 ///
 /// One batch, so the ledger and the journal never disagree about what is
 /// live: a reader, or the next start, finds all of it or none of it.
@@ -343,6 +343,7 @@ mod tests {
             id: id.to_string(),
             parent_id: None,
             cause: GenerationCause::SiteWrite,
+            brought_by: None,
             site_manifest_json: r#"{"files":[]}"#.to_string(),
             block_manifest_json: "[]".to_string(),
             manifest_sha256: "aa".to_string(),

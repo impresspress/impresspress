@@ -734,6 +734,7 @@ async fn cut_off(ctx: &TestContext, site: &[(&str, &str)], phase: ActivationPhas
             id: id.clone(),
             parent_id: manifest.parent_id.clone(),
             cause: GenerationCause::SiteWrite,
+            brought_by: None,
             site_manifest_json: generation::canonical_text(&manifest.site).expect("canonical"),
             block_manifest_json: generation::canonical_text(&manifest.blocks).expect("canonical"),
             manifest_sha256: generation::manifest_sha256(&manifest).expect("hash"),

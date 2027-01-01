@@ -50,6 +50,20 @@ export async function openPutOnline(page: Page) {
 const isAtPutOnline = (page: Page) =>
   page.waitForURL((url) => url.pathname === '/b/dev/online', { timeout: 60_000 });
 
+/** Choose `zip` on the page that opens one, and wait for the question. */
+export async function chooseZip(page: Page, zip: string) {
+  // Nothing has the focus in Firefox in a tab behind another.
+  await page.bringToFront();
+  await page.getByLabel('The zip of the site').setInputFiles(zip);
+  await expect(page.getByRole('heading', { name: 'Replace the site that is here?' })).toBeFocused();
+}
+
+/** Say yes to the zip that is chosen. */
+export async function replaceTheSite(page: Page) {
+  await button(page, 'Replace it').click();
+  await expect(page.getByRole('heading', { name: 'Your site is here.' })).toBeFocused();
+}
+
 export const addressOfSite = (page: Page) => page.getByLabel('The address of your site');
 
 /** Press the button that names the site. */

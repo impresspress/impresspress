@@ -1,7 +1,7 @@
 //! The `/b/dev` page's own static assets — its script, its stylesheet and the
 //! compiler adapter that script imports — the scripts of the pages with a site's
-//! messages and about going online, and the script of the bar over a site of
-//! pages.
+//! messages, about going online and for opening a zip, and the script of the bar
+//! over a site of pages.
 //!
 //! They live with the block rather than in [`crate::ui::assets`] because they
 //! are the sandbox's, not the admin chrome's: a build without `block-dev`
@@ -85,6 +85,10 @@ const MESSAGES_JS: &str = include_str!("assets/messages.js");
 /// The script of the page about going online ([`super::online`]): a module,
 /// served as it is, like the ones it imports.
 pub(super) const ONLINE_JS: &str = include_str!("assets/online.js");
+
+/// The script of the page that opens a zip ([`super::open`]): a module, served
+/// as it is. It imports [`online::UNZIP_SCRIPT_PATH`].
+const OPEN_JS: &str = include_str!("assets/open.js");
 
 /// [`ONLINE_JS`] and the modules it imports, by the address of each. The one
 /// that reads a zip is the site block's too.
@@ -200,6 +204,17 @@ pub fn messages_js() -> &'static str {
 pub fn messages_js_hash() -> &'static str {
     static HASH: OnceLock<String> = OnceLock::new();
     HASH.get_or_init(|| crate::ui::assets::short_hash(messages_js().as_bytes()))
+}
+
+/// The [`super::open::SCRIPT_PATH`] script.
+pub fn open_js() -> &'static str {
+    OPEN_JS
+}
+
+/// Short content hash of [`open_js`], for `page.rs::asset`'s `ETag`.
+pub fn open_js_hash() -> &'static str {
+    static HASH: OnceLock<String> = OnceLock::new();
+    HASH.get_or_init(|| crate::ui::assets::short_hash(open_js().as_bytes()))
 }
 
 /// The script of the page about going online at `path`, with its content hash.

@@ -788,6 +788,7 @@ async fn a_failed_generation_still_makes_an_instance_non_fresh() {
             id: repo::new_id(),
             parent_id: None,
             cause: GenerationCause::SiteWrite,
+            brought_by: None,
             site_manifest_json: r#"{"files":[]}"#.to_string(),
             block_manifest_json: "[]".to_string(),
             manifest_sha256: "aa".to_string(),

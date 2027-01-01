@@ -650,7 +650,7 @@ async fn a_rollback_whose_workspace_update_fails_changes_nothing() {
     ctx.fail_next_storage_put_to("impresspress/dev", "", "workspace.json", "disk is full");
     let rollback_path = format!("/b/dev/api/generations/{id1}/rollback");
     let (status, message) = refusal(dev_post(&ctx, &rollback_path, json!({})).await).await;
-    assert_eq!(status, 500, "{message}");
+    assert_eq!(status, 507, "{message}");
     assert!(message.contains("the storage is full"), "{message}");
 
     // What was live is live, in the folder, in the workspace and in the
@@ -1302,6 +1302,7 @@ async fn insert_staged_site(ctx: &TestContext, site: SiteManifest) -> String {
             id,
             parent_id: manifest.parent_id.clone(),
             cause: GenerationCause::SiteWrite,
+            brought_by: None,
             site_manifest_json: generation::canonical_text(&manifest.site).expect("canonical"),
             block_manifest_json: generation::canonical_text(&manifest.blocks).expect("canonical"),
             manifest_sha256: generation::manifest_sha256(&manifest).expect("hash"),
@@ -1614,15 +1615,15 @@ async fn fail_a_rollback_and_its_undo(ctx: &TestContext, room: usize) -> Owed {
     let target = publish(ctx, TARGET, None).await;
     let live = publish(ctx, LIVE, Some(TARGET)).await;
     let commit_fails = commit_fails(ctx);
-    let over: &dyn Context = if room > SITE.len() {
-        &commit_fails
+    let (over, answer): (&dyn Context, _) = if room > SITE.len() {
+        (&commit_fails, 500)
     } else {
-        ctx
+        (ctx, 507)
     };
 
     ctx.fill_storage_after(room, "disk is full");
     let (status, message) = refusal(roll_back(ctx, over, &target).await).await;
-    assert_eq!(status, 500, "{message}");
+    assert_eq!(status, answer, "{message}");
 
     let newest = &list_generations(ctx, Some(1)).await["generations"][0];
     assert_eq!(newest["cause"], "rollback");
@@ -1766,7 +1767,7 @@ async fn what_a_failed_publish_added_makes_room_for_what_it_replaced() {
     // Room for `a.css`, and then none for `b.css`.
     ctx.fill_storage_after(1, "disk is full");
     let (status, message) = refusal(roll_back(&ctx, &ctx, &target).await).await;
-    assert_eq!(status, 500, "{message}");
+    assert_eq!(status, 507, "{message}");
     assert!(
         message.contains("the storage is full") && !message.contains("restoring"),
         "{message}"
@@ -2093,7 +2094,7 @@ async fn a_start_removes_what_a_failed_first_publish_left() {
         .await,
     )
     .await;
-    assert_eq!(status, 500, "{message}");
+    assert_eq!(status, 507, "{message}");
     assert!(
         message.contains("restoring the previous site failed: internal storage error"),
         "{message}"
@@ -2159,6 +2160,7 @@ async fn stage_only(ctx: &TestContext) -> String {
             id: id.clone(),
             parent_id: None,
             cause: GenerationCause::BlockCompile,
+            brought_by: None,
             site_manifest_json: generation::canonical_text(&manifest.site).expect("canonical"),
             block_manifest_json: generation::canonical_text(&manifest.blocks).expect("canonical"),
             manifest_sha256: generation::manifest_sha256(&manifest).expect("hash"),
@@ -2816,10 +2818,10 @@ async fn a_publish_that_fails_after_the_swap_restores_the_previous_runtime_and_s
     .await
     .expect_err("a publish that fails must fail the activation");
     assert!(
-        matches!(&err, ActivationError::Storage(m) if m.contains("the storage is full")),
+        matches!(&err, ActivationError::Full(m) if m.contains("the storage is full")),
         "{err:?}"
     );
-    assert_eq!(err.status(), 500);
+    assert_eq!(err.status(), 507);
 
     // The runtime was rebuilt with the new block set exactly once, and the
     // swap was then UNDONE — the retained runtime put back, not a second
@@ -3009,6 +3011,7 @@ async fn journal_an_unreadable_generation(ctx: &TestContext, parent: &str) -> St
             id: id.clone(),
             parent_id: Some(parent.to_string()),
             cause: GenerationCause::BlockCompile,
+            brought_by: None,
             site_manifest_json: r#"{"files":[]}"#.to_string(),
             block_manifest_json: "not-json-at-all".to_string(),
             manifest_sha256: "cc".to_string(),
@@ -3278,6 +3281,7 @@ async fn boot_clears_an_active_pointer_to_an_unreadable_generation() {
             id: corrupt.clone(),
             parent_id: None,
             cause: GenerationCause::Seed,
+            brought_by: None,
             // Written by a build this one cannot read.
             site_manifest_json: "not-json-at-all".to_string(),
             block_manifest_json: "[]".to_string(),
@@ -3327,6 +3331,7 @@ async fn an_unreadable_active_pointer_still_converges_on_a_loadable_desired() {
             id: desired.clone(),
             parent_id: None,
             cause: GenerationCause::Seed,
+            brought_by: None,
             site_manifest_json: site,
             block_manifest_json: "[]".to_string(),
             manifest_sha256: "dd".to_string(),

@@ -21,6 +21,9 @@ const SQL_006_POSTGRES: &str = include_str!("006_first_seed_check.postgres.sql")
 const SQL_007_SQLITE: &str = include_str!("007_project.sqlite.sql");
 #[cfg(feature = "postgres")]
 const SQL_007_POSTGRES: &str = include_str!("007_project.postgres.sql");
+const SQL_008_SQLITE: &str = include_str!("008_brought_by.sqlite.sql");
+#[cfg(feature = "postgres")]
+const SQL_008_POSTGRES: &str = include_str!("008_brought_by.postgres.sql");
 
 pub(crate) const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
     ("001_dev_schema", SQL_001_SQLITE),
@@ -30,6 +33,7 @@ pub(crate) const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
     ("005_stamped_columns", SQL_005_SQLITE),
     ("006_first_seed_check", SQL_006_SQLITE),
     ("007_project", SQL_007_SQLITE),
+    ("008_brought_by", SQL_008_SQLITE),
 ];
 
 #[cfg(feature = "postgres")]
@@ -41,6 +45,7 @@ pub(crate) const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
     ("005_stamped_columns", SQL_005_POSTGRES),
     ("006_first_seed_check", SQL_006_POSTGRES),
     ("007_project", SQL_007_POSTGRES),
+    ("008_brought_by", SQL_008_POSTGRES),
 ];
 #[cfg(not(feature = "postgres"))]
 pub(crate) const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[];

@@ -444,7 +444,11 @@ test('the site gets its files, and what the export adds stays here', async () =>
     assert.equal(address, BAKERY);
     assert.deepEqual(files.map(({ path }) => path), paths);
     assert.equal(new TextDecoder().decode(files.at(-1).bytes), '<h1>Hello</h1>');
-    assert.deepEqual(tab.requests, ['/b/dev/api/project', '/b/dev/api/export']);
+    assert.deepEqual(tab.requests, [
+      '/b/dev/api/project',
+      '/b/dev/api/export',
+      '/b/dev/api/project',
+    ]);
   }
 });
 
@@ -574,6 +578,21 @@ test('an answer changes nothing when it is late, unasked or about another site',
   assert.equal(store.online, null, 'another site');
   await tab.says('ready', BAKERY, { round: 2 });
   assert.equal(tab.site.got.length, 1, 'whose pages do not go there either');
+  assert.match(said(tab), /^Your site could not be read here/);
+});
+
+test('pages of another site that was opened in that moment go nowhere', async () => {
+  const store = workspace({ online: { address: BAKERY, version: 3, published_at: MONDAY } });
+  const tab = page(LINUX, { store });
+  tab.submit();
+  Object.defineProperty(store, 'zip', {
+    get() {
+      store.started_at = TUESDAY;
+      return zipOf();
+    },
+  });
+  await tab.says('ready', BAKERY, { round: 1 });
+  assert.deepEqual(tab.site.got, []);
   assert.match(said(tab), /^Your site could not be read here/);
 });
 

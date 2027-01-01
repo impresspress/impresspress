@@ -19,6 +19,30 @@ changes them. Before 1.0, an upgrade may require wiping local data.
 Older entries say "upgrade with `--run-migrations`"; that flag is gone, and
 what it did happens on every native boot.
 
+### "Open a site here": a zip of a site opens in the browser
+
+**What changes.** A browser workspace of pages has a page `/b/dev/open`. It opens the zip of
+a site: a download from the same or another browser, one that a site made that runs with
+`impresspress site`, or a folder that somebody packed. The workspace, its download and "Put
+it online" link to it.
+
+- The page says what is in the zip before anything changes. One press on "Replace it" puts
+  that site in the place of the one that is there, as one version. The earlier site stays
+  among the earlier versions.
+- The limits are those of the workspace: 100 files, 10 MB in all, 512 KB in one file.
+  Messages in a zip stay in it.
+- The site from the zip has no address yet, also where the earlier one was online. Going
+  back to a version of the earlier site begins anew in the same way: the first time it goes
+  online after that, the site asks for the tick "Replace the whole site".
+- `dev_list_generations` lists such a version with the `cause` `rollback`. No tool opens a
+  zip.
+- The prompt and the guide of the example are left out while another site is there, in the
+  workspace and in `dev_read_reference`. They are back with a version of the example.
+- When the device has no room left, the workspace answers 507, which was 500.
+
+**Who has to act.** Nobody. The migration `dev/008_brought_by` adds a column to
+`impresspress__dev__generations`.
+
 ### "Publish the change": a site that is online is changed without replacing it
 
 **What changes.** A browser workspace of pages remembers where its site went online, and as

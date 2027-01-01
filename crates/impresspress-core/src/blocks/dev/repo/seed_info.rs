@@ -18,6 +18,11 @@ use wafer_block::wire::database::BatchWrite;
 use wafer_core::clients::database as db;
 use wafer_run::{context::Context, ErrorCode, WaferError};
 
+#[cfg(feature = "block-dev")]
+use super::{
+    generations::{self, GenerationRow},
+    runtime_state::{self, RuntimeState},
+};
 use crate::util::RecordExt;
 
 pub const TABLE: &str = "impresspress__dev__seed_info";
@@ -68,6 +73,30 @@ pub async fn read(ctx: &dyn Context) -> Result<Option<SeedInfo>, WaferError> {
         guide_markdown: record.str_field("guide_markdown").to_string(),
         llms_text: record.opt_str_field("llms_text"),
     }))
+}
+
+/// [`read`], while the site that the workspace began with is here
+/// ([`is_of_site_here`]).
+#[cfg(feature = "block-dev")]
+pub async fn of_site_here(ctx: &dyn Context) -> Result<Option<SeedInfo>, WaferError> {
+    let state = runtime_state::read(ctx).await?;
+    let live = match &state.active_generation_id {
+        Some(id) => generations::lookup(ctx, id).await?.and_then(Result::ok),
+        None => None,
+    };
+    if is_of_site_here(&state, live.as_ref()) {
+        read(ctx).await
+    } else {
+        Ok(None)
+    }
+}
+
+/// Whether what the seed said is about the site that is here, whose row is
+/// `live`. It is about the one that the workspace began with, and not about
+/// another that took its place, nor about one that nothing can be read of.
+#[cfg(feature = "block-dev")]
+pub fn is_of_site_here(state: &RuntimeState, live: Option<&GenerationRow>) -> bool {
+    live.map_or(!state.was_ever_live(), |row| row.brought_by.is_none())
 }
 
 /// The seeding template's name, or `None` until an import has written it.

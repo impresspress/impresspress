@@ -92,9 +92,10 @@ const PAGES_TOOLS: &[(&str, Option<&str>)] = &[
         Some(
             "The guides to read before you write. `markdown` has the rules: which files are \
              kept and how much of them, what a page may load, the contact form, and what to ask \
-             your user first. `site_markdown` is about the site this workspace started with, \
-             null when it came with none. `suggested_prompt` is the task the workspace page suggests for this \
-             template, empty when it suggests none.",
+             your user first. `site_markdown` is about the example this workspace started with, \
+             and `suggested_prompt` is the task the workspace page suggests for it. The first \
+             is null and the second empty when there is none, and while another site is here that \
+             your user opened: its pages are theirs, and no example to replace.",
         ),
     ),
     (
@@ -111,7 +112,7 @@ const PAGES_TOOLS: &[(&str, Option<&str>)] = &[
             "Write a file of the site under `site/`: a page, a stylesheet, a picture, a font or \
              a document (`dev_read_reference` lists what is kept). The change shows at `/` at \
              once, as a new generation. `expected_sha256` is required: the file's current hash to \
-             replace it (the site starts with files such as `site/index.html`; \
+             replace it (the site has files already, such as `site/index.html`; \
              `dev_list_files` lists every hash), `null` to create it. When what is stored is \
              full, the oldest generations go to make room; `dropped_generations` in the answer \
              says how many did.",
@@ -123,8 +124,8 @@ const PAGES_TOOLS: &[(&str, Option<&str>)] = &[
             "Write several files of the site as ONE change, which shows at `/` at once as one new \
              generation. Every `expected_sha256` is checked before anything is written; any mismatch \
              refuses the whole batch and lists every conflict. Each entry needs its own \
-             `expected_sha256`: the current hash for a file that exists (the site starts with \
-             `site/index.html`), `null` for a new one. Use it for several pages at \
+             `expected_sha256`: the current hash for a file that exists (usually \
+             `site/index.html` does), `null` for a new one. Use it for several pages at \
              once; `dev_write_file` for one file. `dropped_generations` in the answer says how \
              many of the oldest generations went to make room, if any did.",
         ),
@@ -142,7 +143,8 @@ const PAGES_TOOLS: &[(&str, Option<&str>)] = &[
         Some(
             "List the versions of the site that are still kept, newest first, each as a \
              generation. Up to 20 are kept, and the oldest go first when a change needs their \
-             room. A generation whose `status` is `failed` carries `failure_message`, saying why \
+             room. A `cause` of `rollback` also stands for a site that your user opened from a \
+             zip. A generation whose `status` is `failed` carries `failure_message`, saying why \
              it failed.",
         ),
     ),
@@ -315,8 +317,8 @@ impl Offer {
     ///
     /// So is what the bar leads to: the workspace is a plain page for whoever
     /// has the site made ([`super::page`]), and there is one with the site's
-    /// messages ([`super::messages`]) and one about where it can go online
-    /// ([`super::online`]).
+    /// messages ([`super::messages`]), one about where it can go online
+    /// ([`super::online`]) and one that opens another site ([`super::open`]).
     #[cfg(feature = "block-dev")]
     pub const fn frames_site(self) -> bool {
         matches!(self, Self::Pages)
@@ -342,7 +344,11 @@ impl Offer {
             | Route::OnlineScript
             | Route::ApiPlaces
             | Route::ApiProject
-            | Route::ApiProjectWentOnline => self.frames_site(),
+            | Route::ApiProjectWentOnline
+            | Route::Open
+            | Route::OpenScript
+            | Route::ApiSiteFile
+            | Route::ApiSiteReplace => self.frames_site(),
             // A download that runs has the form's program with it.
             Route::ApiExportForm | Route::ApiExportWithChoice => !self.compiles(),
             Route::Page

@@ -1,6 +1,12 @@
 //! The single-row record of the site that this workspace holds and where it
 //! last went online from here (`impresspress__dev__project`).
 //!
+//! `started_at` is when the version was made that the site came with, and it
+//! begins anew whenever the version that goes live is of another site than the
+//! one before it (`super::generations::GenerationRow::brought_by`), or nothing
+//! can be read of that one. So what is known of one site is never taken for the
+//! other's.
+//!
 //! Workspace only (`block-dev`): a site that runs elsewhere has the migration
 //! and never reads the row.
 
@@ -56,7 +62,7 @@ pub async fn went_online(ctx: &dyn Context, now: &WentOnline) -> Result<Project,
         if row.started_at != now.started_at || !is_news(now, row.online.as_ref()) {
             return Ok(row);
         }
-        // Another tab can have written since.
+        // Another tab can have written since, or another site begun.
         let last = row.online.map(|last| last.published_at);
         let unchanged = [
             is(SINGLETON_COLUMN, serde_json::json!(SINGLETON_ID)),
@@ -87,6 +93,21 @@ pub async fn went_online(ctx: &dyn Context, now: &WentOnline) -> Result<Project,
         ErrorCode::Aborted,
         "the project is written by others all the time",
     ))
+}
+
+/// Another site is here, since the version made at `started_at`. It did not go
+/// online from here yet. One write of the batch that makes that version live.
+pub fn begin_op(started_at: &str) -> BatchWrite {
+    BatchWrite::UpdateWhere {
+        collection: TABLE.to_string(),
+        filters: to_wire_filters(&[is(SINGLETON_COLUMN, serde_json::json!(SINGLETON_ID))]),
+        data: json_map(serde_json::json!({
+            "started_at": started_at,
+            "address": null,
+            "version": null,
+            "published_at": null,
+        })),
+    }
 }
 
 /// Whether `now` takes the place of `last`. What a site says can come late or twice.

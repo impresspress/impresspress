@@ -825,7 +825,7 @@ async fn everything_serves_and_keeps_what_it_did() {
 /// are one set, whatever it offers.
 #[tokio::test]
 async fn a_sandbox_declares_the_endpoints_that_answer_and_no_other() {
-    for (offer, not_served) in [(Offer::Everything, 13), (Offer::Pages, 5)] {
+    for (offer, not_served) in [(Offer::Everything, 17), (Offer::Pages, 5)] {
         let ctx = sandbox(offer).await;
         let declared: Vec<(&str, String)> = ctx
             .registered_blocks()
@@ -1073,7 +1073,12 @@ async fn nothing_a_person_reads_says_sandbox_or_dev() {
 
     let mut ctx = with_a_form().await;
     let mut texts = vec![("the workspace".to_string(), page(Offer::Pages).await)];
-    for path in ["/b/dev/online", "/b/dev/messages", "/b/dev/enter"] {
+    for path in [
+        "/b/dev/online",
+        "/b/dev/open",
+        "/b/dev/messages",
+        "/b/dev/enter",
+    ] {
         texts.push((
             path.to_string(),
             output_html(dev_get(&ctx, path).await).await,
@@ -1124,7 +1129,10 @@ async fn nothing_a_person_reads_says_sandbox_or_dev() {
         let (source, _) = assets::online_script(&format!("/b/dev/static/{script}")).expect(script);
         source
     });
-    for script in online.into_iter().chain([assets::messages_js()]) {
+    for script in online
+        .into_iter()
+        .chain([assets::messages_js(), assets::open_js()])
+    {
         let words = without_comments(script).to_lowercase();
         assert!(!words.contains("sandbox"), "{words}");
     }
@@ -1727,6 +1735,8 @@ async fn the_whole_program_offers_no_places() {
         "/b/dev/static/address.js",
         "/b/dev/static/handover.js",
         "/b/dev/static/unzip.js",
+        "/b/dev/open",
+        "/b/dev/static/open.js",
         "/b/dev/api/places",
         "/b/dev/api/project",
     ] {

@@ -88,11 +88,15 @@ pub mod messages;
 #[cfg(feature = "block-dev")]
 pub mod online;
 #[cfg(feature = "block-dev")]
+pub mod open;
+#[cfg(feature = "block-dev")]
 pub mod page;
 #[cfg(feature = "block-dev")]
 pub mod places;
 #[cfg(feature = "block-dev")]
 pub mod project;
+#[cfg(feature = "block-dev")]
+pub mod replace;
 #[cfg(feature = "block-dev")]
 mod room;
 #[cfg(feature = "block-dev")]
@@ -167,8 +171,9 @@ pub const ENTER_PATH: &str = "/b/dev/enter";
 /// prefix matches, and `/b/dev/enter` also matches `/b/dev`. The two `Public`
 /// rows have to come first, or the `Admin` prefix would claim them: the page
 /// whose whole purpose is to sign a visitor in would demand a session, and so
-/// would the script that the pages of the site ask for. The messages page and
-/// the one about going online have rows for their own way back after a sign-in ([`workspace_route`]).
+/// would the script that the pages of the site ask for. The messages page, the
+/// one about going online and the one that opens a zip have rows for their own
+/// way back after a sign-in ([`workspace_route`]).
 ///
 /// A build without `block-dev` has no such list, and registers none of them.
 #[cfg(feature = "block-dev")]
@@ -180,6 +185,7 @@ pub const WORKSPACE_ROUTES: &[(&str, crate::routing::RouteAccess)] = &[
     ),
     (messages::PATH, crate::routing::RouteAccess::Admin),
     (online::PATH, crate::routing::RouteAccess::Admin),
+    (open::PATH, crate::routing::RouteAccess::Admin),
     (ROUTE_PREFIX, crate::routing::RouteAccess::Admin),
 ];
 
@@ -228,6 +234,10 @@ pub enum Route {
     Online,
     /// `GET /b/dev/static/online.js`, and the modules it imports.
     OnlineScript,
+    /// `GET /b/dev/open` — a zip of a site is opened here.
+    Open,
+    /// `GET /b/dev/static/open.js`
+    OpenScript,
     /// `GET /b/dev/api/status`
     ApiStatus,
     /// `GET /b/dev/api/files`
@@ -273,6 +283,10 @@ pub enum Route {
     ApiProject,
     /// `PATCH /b/dev/api/project` — it went online.
     ApiProjectWentOnline,
+    /// `POST /b/dev/api/site/files/{sha256}` — a file of another site.
+    ApiSiteFile,
+    /// `POST /b/dev/api/site/replace` — that one takes the place of this.
+    ApiSiteReplace,
 }
 
 /// The block's HTTP surface: what `handle()` dispatches on and what the
@@ -367,6 +381,10 @@ pub const ROUTES: &[EndpointRoute<Route>] = &[
         Route::OnlineScript,
     )
     .summary("How that page reads the site's files"),
+    EndpointRoute::admin(HttpMethod::Get, open::PATH, Route::Open)
+        .summary("Open a zip of a site here, as a page"),
+    EndpointRoute::admin(HttpMethod::Get, open::SCRIPT_PATH, Route::OpenScript)
+        .summary("The script of the page that opens a zip"),
     EndpointRoute::admin(HttpMethod::Get, "/b/dev/api/status", Route::ApiStatus)
         .summary("Sandbox status")
         .output(response_schema_of::<contracts::StatusResponse>),
@@ -560,6 +578,22 @@ pub const ROUTES: &[EndpointRoute<Route>] = &[
     )
     .input(request_schema_of::<contracts::Project>)
     .output(response_schema_of::<contracts::Project>),
+    // No `.input(..)`: the body is the file.
+    EndpointRoute::admin(HttpMethod::Post, replace::FILE_PATH, Route::ApiSiteFile)
+        .summary("Store a file for another site")
+        .description(
+            "For the page `/b/dev/open`. The body is the file, and the address ends with its \
+             SHA-256. Nothing of the site changes.",
+        ),
+    EndpointRoute::admin(HttpMethod::Post, replace::PATH, Route::ApiSiteReplace)
+        .summary("Put another site in the place of the one that is here")
+        .description(
+            "For the page `/b/dev/open`, once somebody has said yes to it. All of it is one \
+             generation, and none of it is done where one file cannot be. A 409 names the files \
+             that are not stored, or says that the site was changed meanwhile.",
+        )
+        .input(request_schema_of::<contracts::ReplaceSiteRequest>)
+        .output(response_schema_of::<contracts::Project>),
 ];
 
 /// A response builder pre-seeded with `Cache-Control: no-store`.
@@ -628,6 +662,9 @@ pub(crate) fn no_store_error_status(
 /// [`no_store_error`] already documents.
 #[cfg(feature = "block-dev")]
 pub(crate) fn no_store_db_error(error: WaferError, not_found: &str, context: &str) -> OutputStream {
+    if let Some(answer) = no_store_storage_full(&error, context) {
+        return answer;
+    }
     seal_no_store(
         crate::blocks::crud::classify_db_error(error, Some(not_found), context),
         context,
@@ -640,10 +677,25 @@ pub(crate) fn no_store_db_error(error: WaferError, not_found: &str, context: &st
 /// itself names no generation of the caller's.
 #[cfg(feature = "block-dev")]
 pub(crate) fn no_store_db_error_internal(error: WaferError, context: &str) -> OutputStream {
+    if let Some(answer) = no_store_storage_full(&error, context) {
+        return answer;
+    }
     seal_no_store(
         crate::blocks::crud::classify_db_error(error, None, context),
         context,
     )
+}
+
+/// The answer where `error` says that what the sandbox is stored on is full: a
+/// `507`, because trying again does not help.
+#[cfg(feature = "block-dev")]
+fn no_store_storage_full(error: &WaferError, context: &str) -> Option<OutputStream> {
+    use wafer_block::wire::storage::STORAGE_FULL;
+    (error.detail_code() == Some(STORAGE_FULL)).then(|| {
+        tracing::warn!(context = %context, error = %error, "the storage is full");
+        let code = wafer_run::ErrorCode::ResourceExhausted;
+        no_store_error_status(code, 507, "The storage is full")
+    })
 }
 
 /// Seal a [`crate::blocks::crud::DbFailure`] as a `/b/dev` response.
@@ -744,10 +796,11 @@ pub struct DevShared {
     /// An **async** mutex, because the critical section spans storage calls;
     /// a `std::sync::Mutex` cannot be held across an `await` at all. It guards
     /// the manifest only: a mutation releases it before the activation it
-    /// requests, so ordinary editing does not wait behind a publish. The one
-    /// holder that keeps it past the save is a rollback, which replaces the
-    /// manifest's site before it commits: until the commit, or until it has
-    /// put back what it changed (`activation::Run`), an edit would be made to
+    /// requests, so ordinary editing does not wait behind a publish. The
+    /// holders that keep it past the save are a rollback and a site that takes
+    /// the place of this one, which replace the manifest's site before they
+    /// commit: until the commit, or until they have put back what they
+    /// changed (`activation::Run`), an edit would be made to
     /// a site that may not go live. If that cannot be put back, the journal
     /// says so before the lock is released, and the next edit of the site
     /// tries again first (`activation::lock_for_site_edit`).
@@ -1041,6 +1094,8 @@ impl Block for DevBlock {
             Route::MessagesScript => page::handle_messages_script(&msg),
             Route::Online => online::handle(ctx, shared, &msg).await,
             Route::OnlineScript => page::handle_online_script(&msg),
+            Route::Open => open::handle(ctx, &msg).await,
+            Route::OpenScript => page::handle_open_script(&msg),
             Route::ApiStatus => status::handle(ctx, shared).await,
             Route::ApiFilesList => files::handle_list(ctx, shared, &msg).await,
             Route::ApiFilesRead => files::handle_read(ctx, shared, input).await,
@@ -1067,6 +1122,8 @@ impl Block for DevBlock {
             Route::ApiPlaces => places::handle(ctx, shared).await,
             Route::ApiProject => project::handle_read(ctx).await,
             Route::ApiProjectWentOnline => project::handle_went_online(ctx, input).await,
+            Route::ApiSiteFile => replace::handle_file(ctx, shared, &msg, input).await,
+            Route::ApiSiteReplace => replace::handle(ctx, shared, input).await,
         }
     }
 
@@ -1332,6 +1389,7 @@ mod tests {
                 site_frame::BAR_SCRIPT_PATH,
                 messages::PATH,
                 online::PATH,
+                open::PATH,
                 ROUTE_PREFIX
             ]
         );

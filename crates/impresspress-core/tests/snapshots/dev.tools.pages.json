@@ -496,7 +496,7 @@
             "type": "object"
           },
           "template": {
-            "description": "The template this sandbox was seeded from, or null when the seed\ncarried no sandbox block. What an agent reads to know which guide\n`dev_read_reference.site_markdown` will be.",
+            "description": "The template this sandbox was seeded from, or null when the seed\ncarried no sandbox block and while another site is here. What an agent\nreads to know which guide `dev_read_reference.site_markdown` will be.",
             "type": [
               "string",
               "null"
@@ -662,7 +662,7 @@
       }
     },
     {
-      "description": "Write a file of the site under `site/`: a page, a stylesheet, a picture, a font or a document (`dev_read_reference` lists what is kept). The change shows at `/` at once, as a new generation. `expected_sha256` is required: the file's current hash to replace it (the site starts with files such as `site/index.html`; `dev_list_files` lists every hash), `null` to create it. When what is stored is full, the oldest generations go to make room; `dropped_generations` in the answer says how many did.",
+      "description": "Write a file of the site under `site/`: a page, a stylesheet, a picture, a font or a document (`dev_read_reference` lists what is kept). The change shows at `/` at once, as a new generation. `expected_sha256` is required: the file's current hash to replace it (the site has files already, such as `site/index.html`; `dev_list_files` lists every hash), `null` to create it. When what is stored is full, the oldest generations go to make room; `dropped_generations` in the answer says how many did.",
       "inputSchema": {
         "properties": {
           "content": {
@@ -955,7 +955,7 @@
       }
     },
     {
-      "description": "Write several files of the site as ONE change, which shows at `/` at once as one new generation. Every `expected_sha256` is checked before anything is written; any mismatch refuses the whole batch and lists every conflict. Each entry needs its own `expected_sha256`: the current hash for a file that exists (the site starts with `site/index.html`), `null` for a new one. Use it for several pages at once; `dev_write_file` for one file. `dropped_generations` in the answer says how many of the oldest generations went to make room, if any did.",
+      "description": "Write several files of the site as ONE change, which shows at `/` at once as one new generation. Every `expected_sha256` is checked before anything is written; any mismatch refuses the whole batch and lists every conflict. Each entry needs its own `expected_sha256`: the current hash for a file that exists (usually `site/index.html` does), `null` for a new one. Use it for several pages at once; `dev_write_file` for one file. `dropped_generations` in the answer says how many of the oldest generations went to make room, if any did.",
       "inputSchema": {
         "properties": {
           "files": {
@@ -1520,7 +1520,7 @@
       }
     },
     {
-      "description": "List the versions of the site that are still kept, newest first, each as a generation. Up to 20 are kept, and the oldest go first when a change needs their room. A generation whose `status` is `failed` carries `failure_message`, saying why it failed.",
+      "description": "List the versions of the site that are still kept, newest first, each as a generation. Up to 20 are kept, and the oldest go first when a change needs their room. A `cause` of `rollback` also stands for a site that your user opened from a zip. A generation whose `status` is `failed` carries `failure_message`, saying why it failed.",
       "inputSchema": {
         "properties": {
           "limit": {
@@ -2301,7 +2301,7 @@
       }
     },
     {
-      "description": "The guides to read before you write. `markdown` has the rules: which files are kept and how much of them, what a page may load, the contact form, and what to ask your user first. `site_markdown` is about the site this workspace started with, null when it came with none. `suggested_prompt` is the task the workspace page suggests for this template, empty when it suggests none.",
+      "description": "The guides to read before you write. `markdown` has the rules: which files are kept and how much of them, what a page may load, the contact form, and what to ask your user first. `site_markdown` is about the example this workspace started with, and `suggested_prompt` is the task the workspace page suggests for it. The first is null and the second empty when there is none, and while another site is here that your user opened: its pages are theirs, and no example to replace.",
       "inputSchema": {
         "properties": {},
         "type": "object"
@@ -2323,18 +2323,18 @@
             "type": "string"
           },
           "site_markdown": {
-            "description": "The guide of the site this sandbox started with, as Markdown: the CSS\nframework it ships, the page skeleton, what a write refuses, and,\nwhere there is a shop, the storefront element and the catalog API.\nRead it before writing under `site/`. Null when the seed carried none.",
+            "description": "The guide of the site this sandbox started with, as Markdown: the CSS\nframework it ships, the page skeleton, what a write refuses, and,\nwhere there is a shop, the storefront element and the catalog API.\nRead it before writing under `site/`. Null when the seed carried none\nand while another site is here.",
             "type": [
               "string",
               "null"
             ]
           },
           "suggested_prompt": {
-            "description": "The task this template was designed to walk an agent through, as the\nworkspace page suggests it. Empty when the template suggests none or\nthe sandbox carries no seed.",
+            "description": "The task this template was designed to walk an agent through, as the\nworkspace page suggests it. Empty when the template suggests none,\nthe sandbox carries no seed, or another site is here.",
             "type": "string"
           },
           "template": {
-            "description": "The template this sandbox was seeded from (`dev_status.template`), or\nnull when the seed carried no sandbox block.",
+            "description": "The template this sandbox was seeded from (`dev_status.template`), or\nnull when the seed carried no sandbox block and while another site is\nhere.",
             "type": [
               "string",
               "null"
