@@ -51,7 +51,8 @@ impl Here {
         let site_sha256 = replace::fingerprint(&site)?;
         let is_the_example = generation::active(ctx)
             .await?
-            .is_some_and(|(row, _)| row.cause == GenerationCause::Seed);
+            // A change is saved before it goes live, and may not get that far.
+            .is_some_and(|(row, live)| row.cause == GenerationCause::Seed && live.site == site);
         let was_online = repo::project::online_sha256(ctx).await?;
         Ok(Self {
             online: repo::project::read(ctx).await?.online,

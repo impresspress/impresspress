@@ -946,6 +946,8 @@ async fn a_site_that_does_not_come_leaves_address_and_version() {
     let before = all_of(&ctx).await;
     let changed = replace_from(&ctx, &asked, listed(SHOES), other).await;
     assert_eq!(changed.0, 409);
+    assert_eq!(changed.1["here"], json!(here(&ctx).await));
+    assert_eq!(changed.1["online"], online(BAKERY, 3));
     assert_eq!(all_of(&ctx).await, before);
 }
 

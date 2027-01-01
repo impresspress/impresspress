@@ -52,11 +52,12 @@ export function start(window) {
     'change-done',
     'change-is-here',
   ].map(find);
-  const online = JSON.parse(page.dataset.published);
-  const filesHere = JSON.parse(page.dataset.files);
 
-  // The site that the question is about, and whether work is in it that is lost.
+  // The site that the question is about: its files, which are `null` when that is
+  // not known, where it is online, and whether work is in it that is lost.
   let { here } = page.dataset;
+  let filesHere = JSON.parse(page.dataset.files);
+  let online = JSON.parse(page.dataset.published);
   let isUnpublished = page.dataset.unpublished === 'true';
   // What came: the files, and where they are online.
   let came = null;
@@ -71,6 +72,7 @@ export function start(window) {
 
   function askAbout({ files, from }) {
     const isTheSame =
+      filesHere !== null &&
       files.length === Object.keys(filesHere).length &&
       files.every(({ path, sha256 }) => filesHere[path] === sha256);
     const isLost = isUnpublished && !isTheSame;
@@ -131,8 +133,10 @@ export function start(window) {
       refused.hidden = false;
     } else {
       if (said?.error === 'changed') {
-        here = said.here;
-        // What was changed meanwhile is work that is in no download yet.
+        // What was changed meanwhile is work that is in no download yet, also where
+        // the same files were here before.
+        ({ here, online } = said);
+        filesHere = null;
         isUnpublished = true;
         askAbout(came);
       }

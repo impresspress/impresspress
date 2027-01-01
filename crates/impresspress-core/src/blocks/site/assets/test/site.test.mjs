@@ -2518,6 +2518,67 @@ test('the files are the live ones', async () => {
   assert.ok(!names(tab).some((name) => name.includes('messages') || name.includes('download')));
 });
 
+test('what this page put online since the press is what goes over', async () => {
+  const publishes = async (tab) => {
+    await tab.hand(handOver(3, 'two'));
+    await submit(tab);
+  };
+  const undoes = async (tab) => {
+    await tab.press('undo');
+    await submit(tab);
+  };
+  for (const changes of [publishes, undoes]) {
+    for (const isShown of [true, false]) {
+      const { tab, at } = await site({ live: ['one'], undo_to: { number: 2, published_at: DATE } });
+      at.gone.set(2, { back_to: 1, files: at.live.files });
+      const workspace = workspaceOf(tab);
+      const { 'GET versions': versions, 'POST versions': publish } = tab.answers;
+      // The page may fail to hear what is online by now.
+      const isDone = () => {
+        if (!isShown) tab.answers['GET versions'] = [500];
+      };
+      tab.answers['POST versions'] = (...asked) => {
+        isDone();
+        return publish(...asked);
+      };
+      tab.answers['POST undo'] = async () => {
+        isDone();
+        await at.undo();
+        return [201, at.live];
+      };
+      await tab.press('change');
+      await changes(tab);
+      assert.equal(at.live.number, 4);
+      tab.answers['GET versions'] = versions;
+      await workspace.asks(7);
+      assert.equal(workspace.got[0][1].base, 4, `${changes.name} ${isShown}`);
+    }
+  }
+});
+
+test('what another device put online since the press is what goes over', async () => {
+  const { tab, at } = await site({ live: ['one'], undo_to: { number: 2, published_at: DATE } });
+  const workspace = workspaceOf(tab);
+  await tab.press('change');
+  await at.publish('one');
+  await tab.press('undo');
+  await tab.press('open');
+  await workspace.asks(7);
+  assert.equal(workspace.got[0][1].base, 4);
+});
+
+test('the files of the press go over while nothing else is online', async () => {
+  const { tab } = await site({ live: ['one'], undo_to: { number: 2, published_at: DATE } });
+  const workspace = workspaceOf(tab);
+  await tab.press('change');
+  await tab.press('undo');
+  await tab.press('open');
+  const before = names(tab).length;
+  await workspace.asks(7);
+  assert.equal(workspace.got.length, 1);
+  assert.equal(names(tab).length, before, 'they were read at the press');
+});
+
 test('a tab that was loaded again still answers', async () => {
   const { tab } = await site({ live: ['one'] });
   const workspace = workspaceOf(tab);

@@ -41,7 +41,8 @@ export function changeElsewhere(page) {
   const [address] = addresses.split(/\s+/).filter(Boolean);
   const answered = new Set();
   // What was read at the press. A phone can stop this page right after it, and
-  // then it is here for the first answer. Any other reads it anew.
+  // then it is here for the first answer, unless something else went online since.
+  // Any other reads it anew.
   let atThePress = null;
 
   /** Why `files` do not fit into a browser, or nothing. */
@@ -130,5 +131,10 @@ export function changeElsewhere(page) {
     });
   }
 
-  return { open, listen };
+  /** Read anew for the next answer: what was read may be online no more. */
+  function forget() {
+    atThePress = null;
+  }
+
+  return { open, listen, forget };
 }

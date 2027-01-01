@@ -281,6 +281,7 @@ export async function start(window) {
   async function change(send, slow = '') {
     if (isSending) return;
     isSending = true;
+    workspace.forget();
     turn += 1;
     enableButtons(false);
     say('One moment…');
@@ -467,6 +468,7 @@ export async function start(window) {
     if (status === null) return;
     if (status === 401) return enterAgain();
     if (status !== 200) return show('failed');
+    if (says.live?.number !== live?.number) workspace.forget();
     live = says.live;
     pages.recognise(live);
     // The messages of a zip come right after its pages.

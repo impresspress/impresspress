@@ -541,7 +541,13 @@ async fn the_example_is_nobodys_work() {
             .contains("data-unpublished=\"true\"")
     };
     assert!(!warns().await);
+    // It is saved, and the version with it does not go live.
+    ctx.fail_next_storage_put_to("wafer-run/web", "site", "mine.html", "broken");
     let written = write(&ctx, "site/mine.html", "<h1>Mine</h1>").await;
+    assert_ne!(written.status, 200, "{}", body(&written));
+    assert!(files(&ctx).await.contains_key("site/mine.html"));
+    assert!(warns().await);
+    let written = write(&ctx, "site/more.html", "<h1>More</h1>").await;
     assert_eq!(written.status, 200, "{}", body(&written));
     assert!(warns().await);
 }

@@ -286,10 +286,16 @@ pub async fn handle(
     }
 }
 
-/// Something else is here than what the person was asked about: what it is now.
+/// Something else is here than what the person was asked about: what it is now,
+/// and where that is online.
 async fn changed(ctx: &dyn Context) -> OutputStream {
-    match here(ctx).await {
-        Ok(here) => refused(409, serde_json::json!({"error": "changed", "here": here})),
+    let now = async {
+        let here = here(ctx).await?;
+        let online = project::read(ctx).await?.online;
+        Ok::<_, WaferError>(serde_json::json!({"error": "changed", "here": here, "online": online}))
+    };
+    match now.await {
+        Ok(now) => refused(409, now),
         Err(e) => no_store_db_error_internal(e, "site replace: reading what is here failed"),
     }
 }

@@ -93,7 +93,7 @@ function page(t, { files = {}, isUnpublished = false, online = null, answers = [
         return { status: 204, ok: true };
       }
       assert.equal(path, REPLACE);
-      const answer = answers.shift();
+      const answer = await answers.shift();
       if (answer instanceof Error) throw answer;
       if (answer) return json(...answer);
       const asked = JSON.parse(body);
@@ -288,6 +288,36 @@ test('what is changed here meanwhile is spoken of before the next press', async 
   assert.equal(it.workspace.replaced, null);
   await it.press('replace');
   assert.equal(it.workspace.replaced.expected_site_sha256, 'second');
+});
+
+test('a change of the very site that came is spoken of before the next press', async (t) => {
+  const files = { 'index.html': 'Bread' };
+  const online = { address: BAKERY, version: 4, published_at: MONDAY };
+  const changed = (now) => [409, { error: 'changed', here: 'second', online: now }];
+  const it = page(t, { files, online, answers: [changed(online), changed(null)] });
+  await it.hand();
+  assert.deepEqual([it.find('begun').hidden, it.find('lost').hidden], [true, true]);
+  await it.press('replace');
+  assert.match(it.says(), /changed meanwhile/);
+  assert.deepEqual([it.find('begun').hidden, it.find('first').hidden], [false, true]);
+
+  // By now it is a site that never was online.
+  await it.press('again');
+  assert.deepEqual([it.find('begun').hidden, it.find('first').hidden], [true, false]);
+  assert.deepEqual([it.find('lost').hidden, it.find('keep').hidden], [false, false]);
+  assert.equal(it.find('own').hidden, false);
+  assert.equal(it.workspace.replaced, null);
+});
+
+test('no second yes is taken while the site is replaced', async (t) => {
+  let answer;
+  const it = page(t, { answers: [new Promise((answers) => (answer = answers))] });
+  await it.hand();
+  const replaces = it.press('replace');
+  assert.deepEqual([it.find('replace').disabled, it.find('again').disabled], [true, true]);
+  answer([500, null]);
+  await replaces;
+  assert.deepEqual([it.find('replace').disabled, it.find('again').disabled], [false, false]);
 });
 
 test('a site that is not taken is explained, and nothing is replaced', async (t) => {

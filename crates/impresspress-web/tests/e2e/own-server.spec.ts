@@ -357,6 +357,32 @@ test('a site is changed from a browser that never saw it, and what is outdated l
   });
 });
 
+test('what is changed here before the yes is not lost with it', async ({ page, site, baseURL }) => {
+  test.setTimeout(300_000);
+  await openPutOnline(page);
+  await siteFor(await page.context().newPage(), site, baseURL!);
+  const tab = await handOver(page, site);
+  await publish(tab, 1);
+
+  // The very version that is online is here.
+  const host = `localhost:${site.port}`;
+  const there = await pressChangeThisSite(tab, host);
+  const asked = question(there, host);
+  await expect(asked.getByRole('link', { name: 'Download what is here' })).toBeHidden();
+  await changeThisSite(page);
+  await rewrite(page, HOURS, 'Sunday: closed');
+
+  await there.bringToFront();
+  await button(there, `Change ${host} here`).click();
+  await expect(there.getByText('was changed meanwhile')).toBeVisible();
+  await expect(asked).toContainText('You have begun to change this site here already');
+  await expect(asked.getByRole('link', { name: 'Download what is here' })).toBeVisible();
+  await asked.getByRole('link', { name: 'Go on with my change' }).click();
+  await there.waitForURL((url) => url.pathname === '/b/dev', { timeout: 60_000 });
+  await there.goto('/');
+  await expect(there.getByText('Sunday: closed')).toBeVisible();
+});
+
 test('another page can offer its pages, and nothing is taken without a yes', async ({
   page,
   context,

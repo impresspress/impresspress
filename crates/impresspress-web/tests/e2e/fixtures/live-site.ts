@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomInt } from 'node:crypto';
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer, type AddressInfo } from 'node:net';
+import { createServer } from 'node:net';
 import { networkInterfaces, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -26,13 +26,23 @@ export function networkAddress(): string | undefined {
   return all.find((it) => it.family === 'IPv4' && !it.internal)?.address;
 }
 
-/** A port that nobody uses now. */
+/**
+ * A port that nobody uses now, and that no system gives to a program which asks
+ * for any: those are higher. So it is still free when the site starts, and when it
+ * starts again.
+ */
 async function freePort(): Promise<number> {
-  const server = createServer();
-  await new Promise<void>((listens) => server.listen(0, '0.0.0.0', listens));
-  const { port } = server.address() as AddressInfo;
-  await new Promise((closed) => server.close(closed));
-  return port;
+  for (;;) {
+    const port = randomInt(20_000, 32_768);
+    const server = createServer();
+    const isFree = await new Promise<boolean>((tried) => {
+      server.once('error', () => tried(false));
+      server.listen(port, '0.0.0.0', () => tried(true));
+    });
+    if (!isFree) continue;
+    await new Promise((closed) => server.close(closed));
+    return port;
+  }
 }
 
 /** A site in a folder of its own, which can be stopped and started again. */
