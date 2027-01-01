@@ -1,6 +1,12 @@
 //! The single-row record of the site that this workspace holds and where it
 //! last went online from here (`impresspress__dev__project`).
 //!
+//! A site begins with the version that brought it: `started_at` is when that
+//! was made, and each version made before it is of another site. So going back
+//! to one of those begins anew, and what is known of one site is never taken
+//! for the other's. Versions have to be made one after the other for that,
+//! whatever a clock says (`super::generations::staged`).
+//!
 //! Workspace only (`block-dev`): a site that runs elsewhere has the migration
 //! and never reads the row.
 
@@ -11,6 +17,7 @@ use wafer_block::{
 use wafer_core::clients::database as db;
 use wafer_run::{context::Context, ErrorCode, WaferError};
 
+use super::generations::{GenerationCause, GenerationRow};
 use crate::{
     blocks::dev::contracts::{Project, Publication},
     util::{json_map, to_wire_filters, RecordExt},
@@ -66,10 +73,11 @@ pub async fn went_online(
         if row.started_at != started_at || !is_news {
             return Ok(row);
         }
-        // Another tab can have written since.
+        // Another tab can have written since, or another site begun.
         let last = row.online.map(|last| last.published_at);
         let unchanged = [
             is(SINGLETON_COLUMN, serde_json::json!(SINGLETON_ID)),
+            is("started_at", serde_json::json!(started_at)),
             is("published_at", serde_json::json!(last)),
         ];
         let write = BatchWrite::UpdateWhere {
@@ -96,6 +104,32 @@ pub async fn went_online(
         ErrorCode::Aborted,
         "the project is written by others all the time",
     ))
+}
+
+/// Another site is here, since the version made at `started_at`. It did not go
+/// online from here yet. One write of the batch that makes that version live.
+pub fn begin_op(started_at: &str) -> BatchWrite {
+    BatchWrite::UpdateWhere {
+        collection: TABLE.to_string(),
+        filters: to_wire_filters(&[is(SINGLETON_COLUMN, serde_json::json!(SINGLETON_ID))]),
+        data: json_map(serde_json::json!({
+            "started_at": started_at,
+            "address": null,
+            "version": null,
+            "published_at": null,
+        })),
+    }
+}
+
+/// Whether `version` is of the site that is here. One whose time cannot be read
+/// is not, and neither is one that was to bring a whole site and never went
+/// live: nothing says which site that was.
+pub async fn has_version(ctx: &dyn Context, version: &GenerationRow) -> Result<bool, WaferError> {
+    if version.cause == GenerationCause::Rollback && version.activated_at.is_none() {
+        return Ok(false);
+    }
+    let began = moment(&read(ctx).await?.started_at);
+    Ok(began.is_some() && moment(&version.created_at) >= began)
 }
 
 /// When `published_at` was; `None`, before every other, where that is no time.

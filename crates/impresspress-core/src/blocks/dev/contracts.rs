@@ -780,6 +780,29 @@ pub struct Publication {
     pub published_at: String,
 }
 
+/// Body of `POST /b/dev/api/site/replace`.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReplaceSiteRequest {
+    /// Which site may be replaced: the fingerprint that the page `/b/dev/open`
+    /// had of it when your user said yes.
+    pub expected_site_sha256: String,
+    /// Every file of the site that takes its place.
+    pub files: Vec<NewSiteFile>,
+}
+
+/// One file of a site that takes the place of the one that is here.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NewSiteFile {
+    /// Where the file is in the site, such as `index.html`.
+    pub path: String,
+    /// The SHA-256 under which its content was stored.
+    pub sha256: String,
+    /// Size in bytes.
+    pub size: u64,
+}
+
 /// What was counted about the site as it is now.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]

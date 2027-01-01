@@ -286,6 +286,23 @@ async fn the_page_about_going_online_is_a_plain_page() {
     assert!(head.contains("href=\"/b/dev/online\""), "{head}");
 }
 
+/// Whoever has a zip in hand finds the page that opens one from wherever a zip
+/// is spoken of. The bar, which everybody sees, does not speak of it.
+#[tokio::test]
+async fn the_page_that_opens_a_zip_is_found_where_a_zip_is_spoken_of() {
+    assert_plain(&page_of_a_pages_sandbox("/b/dev/open").await);
+    let workspace = page_of_a_pages_sandbox("/b/dev").await;
+    let online = page_of_a_pages_sandbox("/b/dev/online").await;
+    for (html, count) in [(workspace, 2), (online, 1)] {
+        assert_eq!(
+            html.matches("href=\"/b/dev/open\"").count(),
+            count,
+            "{html}"
+        );
+    }
+    assert!(!assets::bar_js().contains("dev/open"));
+}
+
 /// Neither address exists where no bar leads to it.
 #[tokio::test]
 async fn a_sandbox_that_offers_everything_has_no_messages_page() {

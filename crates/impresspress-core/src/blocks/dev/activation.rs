@@ -300,10 +300,11 @@ pub(super) async fn schedule_maintenance(
 /// displace content written after its own read). Both are read inside
 /// [`activate`], after the journal, so the newest persisted state always wins.
 ///
-/// A build without `block-dev` has one intent, [`Self::Seed`]: the other
-/// three are what the workspace's handlers ask for, and they are compiled
-/// only with those handlers (`SiteOnly` from a file write, `BlockSet` from a
-/// compile or a block removal, `Rollback` from the generations API).
+/// A build without `block-dev` has one intent, [`Self::Seed`]: the others are
+/// what the workspace's handlers ask for, and they are compiled only with
+/// those handlers (`SiteOnly` from a file write, `BlockSet` from a compile or a
+/// block removal, `Rollback` from the generations API, `Replace` from a site
+/// that is opened).
 #[derive(Debug)]
 pub enum ActivationIntent {
     /// Publish the workspace's `site/` half, keeping whatever block set is
@@ -339,6 +340,23 @@ pub enum ActivationIntent {
     Rollback {
         /// The generation whose contents are being republished.
         target: GenerationManifest,
+        /// Its row, which says whether it is of the site that is here
+        /// ([`repo::project`]).
+        row: Box<GenerationRow>,
+    },
+    /// Publish `site`, which is another one, in the place of the workspace's,
+    /// and keep whatever block set is live.
+    ///
+    /// Only where the workspace still holds `expected`, or `site` already.
+    /// Otherwise this is [`Self::SiteOnly`]: what was saved meanwhile goes
+    /// online, and the caller finds that `site` did not. It runs as a rollback
+    /// does, which puts a whole site in place and takes the workspace along.
+    #[cfg(feature = "block-dev")]
+    Replace {
+        /// The site that may be replaced.
+        expected: SiteManifest,
+        /// The one that takes its place.
+        site: SiteManifest,
     },
     /// Generation 0, imported from the seed bundle at a start.
     ///
@@ -363,7 +381,8 @@ impl ActivationIntent {
     /// that do not name one explicitly read the same persisted workspace at
     /// dequeue that this request has already written to. A rollback or a seed
     /// *does* name one explicitly, and replaces the workspace wholesale, so a
-    /// site write racing with it was going to be overwritten either way.
+    /// site write racing with it was going to be overwritten either way. A
+    /// replacement gives way to such a write when its turn comes.
     #[cfg(feature = "block-dev")]
     fn supersedes(&self, pending: &Self) -> bool {
         !matches!(self, Self::SiteOnly) || matches!(pending, Self::SiteOnly)
@@ -379,9 +398,21 @@ impl ActivationIntent {
     }
 }
 
-/// Resolve `intent` into the manifest to stage, against the state that is
-/// current now, and the rows to store with it: a seed's, and none for any
-/// other intent.
+/// What to stage for an intent.
+#[cfg(feature = "block-dev")]
+struct Composed {
+    manifest: GenerationManifest,
+    /// The rows to store with it: a seed's, and none for any other intent.
+    rows: Vec<BatchWrite>,
+    cause: GenerationCause,
+    /// Whether it brings another site than the one that is here.
+    begins: bool,
+    /// Whether nobody may edit the workspace until it is live.
+    holds: bool,
+}
+
+/// Resolve `intent`, asked for as `cause`, into what to stage, against the
+/// state that is current now.
 ///
 /// `held` is the caller's `DevShared::workspace_manifest` guard, which it
 /// keeps until the manifest's staged row is inserted — see
@@ -393,11 +424,14 @@ impl ActivationIntent {
 async fn compose(
     ctx: &dyn Context,
     held: &WorkspaceGuard<'_>,
+    mut cause: GenerationCause,
     intent: ActivationIntent,
     previous: Option<&(GenerationRow, GenerationManifest)>,
-) -> Result<(GenerationManifest, Vec<BatchWrite>), ActivationError> {
+) -> Result<Composed, ActivationError> {
     let active_blocks =
         || previous.map_or_else(Vec::new, |(_row, manifest)| manifest.blocks.clone());
+    let mut rows = Vec::new();
+    let (mut begins, mut holds) = (false, false);
     let manifest = match intent {
         ActivationIntent::SiteOnly => {
             GenerationManifest::staged(workspace_site(ctx, held).await?, active_blocks())
@@ -409,12 +443,38 @@ async fn compose(
             };
             GenerationManifest::staged(site, blocks)
         }
-        ActivationIntent::Rollback { target } => {
+        ActivationIntent::Rollback { target, row } => {
+            begins = !repo::project::has_version(ctx, &row)
+                .await
+                .map_err(storage_error)?;
             GenerationManifest::staged(target.site, target.blocks)
         }
-        ActivationIntent::Seed { manifest, rows } => return Ok((manifest, rows)),
+        ActivationIntent::Replace { expected, site } => {
+            let here = workspace_site(ctx, held).await?;
+            let is_agreed = here == expected || here == site;
+            if is_agreed {
+                begins = true;
+                holds = true;
+            } else {
+                cause = GenerationCause::SiteWrite;
+            }
+            GenerationManifest::staged(if is_agreed { site } else { here }, active_blocks())
+        }
+        ActivationIntent::Seed {
+            manifest,
+            rows: its_rows,
+        } => {
+            rows = its_rows;
+            manifest
+        }
     };
-    Ok((manifest, Vec::new()))
+    Ok(Composed {
+        manifest,
+        rows,
+        cause,
+        begins,
+        holds,
+    })
 }
 
 /// The workspace's `site/` half as a site manifest, read from storage.
@@ -470,8 +530,9 @@ async fn compose(
 /// 2. **It does not nest with the run's.** One activation makes both, one
 ///    after the other: this guard is dropped once the staged row is
 ///    inserted, before `activate_staged` starts the run that may take the
-///    next. A run takes it once, and it is dropped with the run, before the
-///    maintenance an inline activation runs takes the lock a third time.
+///    next, or given to that run, which then takes none (`Replace`). A run
+///    takes it once, and it is dropped with the run, before the maintenance an
+///    inline activation runs takes the lock a third time.
 /// 3. **The one lock ordering in the block still has no reverse edge.**
 ///    `compile` is taken above this (`blocks_api`, `generations_api`) and this
 ///    lock is taken below it; nothing anywhere takes `compile` while holding
@@ -480,8 +541,9 @@ async fn compose(
 ///    guard spans `settle`, `workspace::load` and
 ///    `repo::stage_activation`; an edit's spans `settle` and its save; a
 ///    rollback's the save of the manifest and the commit, and a failed run's
-///    what it takes to undo it; the collector's its listing, its roots and
-///    its deletes. None of them takes another lock, asks for an activation
+///    what it takes to undo it; a replacement's all of its activation, which
+///    keeps the block set and so builds no runtime; the collector's its
+///    listing, its roots and its deletes. None of them takes another lock, asks for an activation
 ///    or builds a runtime inside it.
 #[cfg(feature = "block-dev")]
 async fn workspace_site(
@@ -727,9 +789,15 @@ async fn activate(
     let previous = load_previous(ctx, &state).await?;
     let state = settle(ctx, &composing, &state, previous.as_ref()).await?;
     #[cfg(feature = "block-dev")]
-    let (mut manifest, rows) = compose(ctx, &composing, intent, previous.as_ref()).await?;
+    let Composed {
+        mut manifest,
+        rows,
+        cause,
+        begins,
+        holds,
+    } = compose(ctx, &composing, cause, intent, previous.as_ref()).await?;
     #[cfg(not(feature = "block-dev"))]
-    let ActivationIntent::Seed { mut manifest, rows } = intent;
+    let (ActivationIntent::Seed { mut manifest, rows }, begins, holds) = (intent, false, false);
 
     // The id is minted here, not by the repo, because the manifest has to
     // carry it before it is hashed (design §11.3) — and the parent is
@@ -750,12 +818,15 @@ async fn activate(
                 .map_err(storage_error)?,
             manifest_sha256: generation::manifest_sha256(&manifest).map_err(storage_error)?,
         },
+        previous.as_ref().map(|(row, _)| row),
         &state,
         rows,
     )
     .await
     .map_err(storage_error)?;
-    drop(composing);
+    // An edit that is saved from here on is made to the site it finds. Where
+    // that is about to be replaced, it waits and finds the new one.
+    let held = holds.then_some(composing);
 
     // The files validation does not read. The active generation was
     // validated when it activated, and an edit publishes none of the files
@@ -782,7 +853,9 @@ async fn activate(
             manifest: &manifest,
             previous: previous.as_ref(),
             state: &state,
+            begins,
         },
+        held,
         live_site,
         maintenance,
     )
@@ -791,7 +864,7 @@ async fn activate(
 
 /// A generation row that has been staged, with what it would succeed.
 ///
-/// The four always travel together: a [`Run`] validates and publishes
+/// They always travel together: a [`Run`] validates and publishes
 /// `manifest`, records the outcome on `row` and in the journal, and puts
 /// `previous` back if it does not commit. [`activate`] builds them after
 /// staging, [`converge_on_boot`] and [`settle`] from the journal.
@@ -803,6 +876,8 @@ struct Staged<'a> {
     previous: Option<&'a (GenerationRow, GenerationManifest)>,
     /// The journal as it was before this activation wrote to it.
     state: &'a RuntimeState,
+    /// Whether another site is here from its commit on ([`repo::project`]).
+    begins: bool,
 }
 
 impl Staged<'_> {
@@ -825,12 +900,14 @@ impl Staged<'_> {
 /// already exists: re-staging it would mint a second id for one desired state
 /// and break the append-only history's parent chain.
 ///
-/// `live_site` is a site manifest whose files validation does not read again
-/// (see [`lost_content`]).
-async fn activate_staged(
-    ctx: &dyn Context,
-    shared: &Arc<super::DevShared>,
-    staged: Staged<'_>,
+/// `held` is the workspace's lock where the caller has not let go of it since
+/// it composed the manifest. `live_site` is a site manifest whose files
+/// validation does not read again (see [`lost_content`]).
+async fn activate_staged<'a>(
+    ctx: &'a dyn Context,
+    shared: &'a Arc<super::DevShared>,
+    staged: Staged<'a>,
+    held: Option<WorkspaceGuard<'a>>,
     live_site: Option<&SiteManifest>,
     maintenance: Maintenance,
 ) -> Result<ActivationOutcome, ActivationError> {
@@ -847,7 +924,7 @@ async fn activate_staged(
     let (activated_at, published) = {
         // In a block of its own, because a rollback's run holds the
         // workspace's lock, and maintenance below takes it.
-        let mut run = Run::new(ctx, shared, staged);
+        let mut run = Run::new(ctx, shared, staged, held);
         match run.go_live(live_site, &mut progress).await {
             Ok(committed) => committed,
             Err(error) => return Err(run.abandon(error).await),
@@ -914,8 +991,9 @@ struct Run<'a> {
     rebuilt: bool,
     /// What else has changed.
     changed: Changed,
-    /// The workspace's lock, once a rollback has reached the workspace: held
-    /// until the rollback is committed or undone.
+    /// The workspace's lock, once a rollback has reached the workspace, and
+    /// from the start for a replacement: held until the run is committed or
+    /// undone.
     held: Option<WorkspaceGuard<'a>>,
 }
 
@@ -930,14 +1008,19 @@ struct Changed {
 }
 
 impl<'a> Run<'a> {
-    fn new(ctx: &'a dyn Context, shared: &'a super::DevShared, staged: Staged<'a>) -> Self {
+    fn new(
+        ctx: &'a dyn Context,
+        shared: &'a super::DevShared,
+        staged: Staged<'a>,
+        held: Option<WorkspaceGuard<'a>>,
+    ) -> Self {
         Self {
             ctx,
             shared,
             staged,
             rebuilt: false,
             changed: Changed::default(),
-            held: None,
+            held,
         }
     }
 
@@ -957,6 +1040,7 @@ impl<'a> Run<'a> {
             manifest,
             previous,
             state,
+            begins,
         } = self.staged;
         let previous_manifest = previous.map(|(_, manifest)| manifest);
 
@@ -1051,11 +1135,18 @@ impl<'a> Run<'a> {
         // --- Commit --------------------------------------------------------
         let now = repo::now();
         // What was recorded about a seed that was not live is over then.
-        let also = if row.cause == GenerationCause::Seed {
-            vec![seed::clear_failure_op()]
-        } else {
-            Vec::new()
-        };
+        let mut also = Vec::new();
+        if row.cause == GenerationCause::Seed {
+            also.push(seed::clear_failure_op());
+        }
+        // In the same batch, so that no site is ever online here with the
+        // address of another.
+        #[cfg(feature = "block-dev")]
+        if begins {
+            also.push(repo::project::begin_op(&row.created_at));
+        }
+        #[cfg(not(feature = "block-dev"))]
+        let _ = begins;
         repo::commit_activation(
             self.ctx,
             &row.id,
@@ -1171,14 +1262,16 @@ impl<'a> Run<'a> {
     /// from. A rollback that went live and left the workspace holding the
     /// site it replaced would be undone by the very next keystroke.
     ///
-    /// The lock taken here is held until the run ends. Every file mutation is
-    /// a read-modify-write of the whole manifest under the same lock, so none
+    /// The lock is taken here, unless a replacement has it already, and held
+    /// until the run ends. Every file mutation is a read-modify-write of the whole manifest under the same lock, so none
     /// of them can build on the adopted site before the rollback is live, or
     /// be lost when the manifest kept here goes back. It cannot deadlock with
     /// the queue this runs under: `workspace_site` carries the argument.
     #[cfg(feature = "block-dev")]
     async fn adopt_site(&mut self) -> Result<(), WaferError> {
-        self.held = Some(self.shared.workspace_manifest.lock().await);
+        if self.held.is_none() {
+            self.held = Some(self.shared.workspace_manifest.lock().await);
+        }
         let before = workspace_before(self.ctx, self.staged).await?;
         let mut adopted = before.clone();
         replace_site(&mut adopted, &self.staged.manifest.site);
@@ -1349,6 +1442,8 @@ async fn settle(
                 manifest,
                 previous,
                 state,
+                // It does not go live.
+                begins: false,
             };
             let undone = undo(ctx, held, staged, Changed::default()).await;
             let reason = match (&row.failure_message, &undone) {
@@ -1644,7 +1739,11 @@ pub async fn converge_on_boot(
                         manifest: &manifest,
                         previous: previous.as_ref(),
                         state: &state,
+                        // Nothing says any more which site it was to bring.
+                        // At most one that is the same is asked about again.
+                        begins: row.cause == GenerationCause::Rollback,
                     },
+                    None,
                     None,
                     Maintenance::Inline,
                 )

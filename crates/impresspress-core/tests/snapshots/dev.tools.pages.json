@@ -1520,7 +1520,7 @@
       }
     },
     {
-      "description": "List the versions of the site that are still kept, newest first, each as a generation. Up to 20 are kept, and the oldest go first when a change needs their room. A generation whose `status` is `failed` carries `failure_message`, saying why it failed.",
+      "description": "List the versions of the site that are still kept, newest first, each as a generation. Up to 20 are kept, and the oldest go first when a change needs their room. A `cause` of `rollback` also stands for a site that your user opened from a zip. A generation whose `status` is `failed` carries `failure_message`, saying why it failed.",
       "inputSchema": {
         "properties": {
           "limit": {

@@ -46,6 +46,16 @@ pub(crate) fn now() -> String {
     chrono::Utc::now().to_rfc3339()
 }
 
+/// [`now`], or the first moment after `earlier` where that is later.
+fn now_after(earlier: Option<&str>) -> String {
+    let now = chrono::Utc::now();
+    let next = earlier
+        .and_then(|earlier| chrono::DateTime::parse_from_rfc3339(earlier).ok())
+        .and_then(|earlier| earlier.checked_add_signed(chrono::TimeDelta::microseconds(1)))
+        .map_or(now, |next| now.max(next.to_utc()));
+    next.to_rfc3339()
+}
+
 /// Stage a generation: append `new` to the ledger as `Staged`, name it in the
 /// journal as the one being activated, and write `rows`, which belong to it.
 /// Returns the generation's row as stored.
@@ -55,16 +65,18 @@ pub(crate) fn now() -> String {
 /// generation. A process that ends before this has written nothing of it; after
 /// it, the next start finds all it needs to go on.
 ///
-/// `state` is the journal as the activation found it, at rest. `rows` are what
-/// a seed brings with its generation, and none for every other activation
+/// `state` is the journal as the activation found it, at rest, and `previous`
+/// the row of the generation that is live. `rows` are what a seed brings with
+/// its generation, and none for every other activation
 /// (`super::activation::ActivationIntent`).
 pub async fn stage_activation(
     ctx: &dyn Context,
     new: &NewGeneration,
+    previous: Option<&GenerationRow>,
     state: &RuntimeState,
     rows: Vec<BatchWrite>,
 ) -> Result<GenerationRow, WaferError> {
-    let row = generations::staged(new);
+    let row = generations::staged(new, previous);
     let mut writes = rows;
     writes.push(generations::insert_op(&row));
     writes.push(runtime_state::write_op(&RuntimeState {
@@ -99,8 +111,8 @@ async fn send(
 /// Make generation `id` the live one: its row is `Active` as of `now`, the row
 /// it replaces is `Superseded`, and the journal names it as active with
 /// nothing in flight. `also` is what else changes when it goes live: for a
-/// seed, what was recorded about it is deleted, and nothing for every other
-/// generation.
+/// seed, what was recorded about it is deleted, and for one that brings another
+/// site, the project begins anew.
 ///
 /// One batch, so the ledger and the journal never disagree about what is
 /// live: a reader, or the next start, finds all of it or none of it.
@@ -420,6 +432,7 @@ mod tests {
         let staged = stage_activation(
             &ctx,
             &generation("next"),
+            None,
             &found,
             vec![builds::insert_valid_op(&build())],
         )
@@ -453,6 +466,7 @@ mod tests {
         stage_activation(
             &ctx,
             &generation("next"),
+            None,
             &found,
             vec![twice.clone(), twice],
         )

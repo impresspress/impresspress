@@ -188,13 +188,21 @@ export function start(window) {
     return answer;
   }
 
+  /** What the workspace remembers, as long as it holds the site of this page. */
+  async function sameProject() {
+    const now = await (await fetched(PROJECT)).json();
+    if (now.started_at !== project.started_at) throw new Error('another site is here now');
+    return now;
+  }
+
   /** The pages for the site at `address`, and the version there that they start from. */
   async function pagesFor(address, isWhole) {
     // Asked first. So the files can only be newer than the version they name.
-    const now = await (await fetched(PROJECT)).json();
-    if (now.started_at !== project.started_at) throw new Error('another site is here now');
+    const now = await sameProject();
     const start = !isWhole && now.online?.address === address ? now.online : null;
     const zip = await (await fetched('/b/dev/api/export')).blob();
+    // And once more, because another site can have been opened in between.
+    await sameProject();
     return {
       base: start?.version ?? null,
       published_at: start?.published_at ?? null,

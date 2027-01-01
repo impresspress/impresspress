@@ -5,7 +5,7 @@ import type { AddressInfo } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import { test, expect, type Page, type TestInfo } from '@playwright/test';
 import { bootServiceWorker, publishedPageTools, runFromConsole } from './fixtures/dev-sandbox';
-import { enter, goToPutOnline, run } from './fixtures/pages-workspace';
+import { chooseZip, enter, goToPutOnline, replaceTheSite, run } from './fixtures/pages-workspace';
 import { execute, structured, waitForTool } from './fixtures/webmcp-helpers';
 
 /**
@@ -297,6 +297,63 @@ test('the download has a mail link in place of the form', async ({ page, hasTouc
     'href',
     'mailto:hello@bakery.example',
   );
+});
+
+test('a download opens again as the same site', async ({ page, hasTouch }, testInfo) => {
+  test.setTimeout(180_000);
+  await bootServiceWorker(page);
+  await enter(page);
+  const files = async () =>
+    (await run(page, 'dev_list_files', {})).files.map(({ path, sha256 }: any) => [path, sha256]);
+  const downloaded = await files();
+  await page.getByLabel('Keep the contact form').check();
+  await downloadSite(page, testInfo);
+
+  // Another site since: a page changed, one more, and one less.
+  const { content, sha256 } = await run(page, 'dev_read_file', { path: 'site/index.html' });
+  await run(page, 'dev_write_files', {
+    files: [
+      {
+        path: 'site/index.html',
+        content: content.replace(HOURS, 'Sunday: closed'),
+        expected_sha256: sha256,
+      },
+      { path: 'site/news.html', content: '<h1>News</h1>', expected_sha256: null },
+    ],
+  });
+  const about = await run(page, 'dev_read_file', { path: 'site/about.html' });
+  await run(page, 'dev_delete_file', { path: 'site/about.html', expected_sha256: about.sha256 });
+  expect(await files()).not.toEqual(downloaded);
+
+  await page.getByRole('link', { name: 'Open it here' }).click();
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Open a site here');
+  const zip = testInfo.outputPath('site.zip');
+  await chooseZip(page, zip);
+  const question = page.getByRole('region', { name: 'Replace the site that is here?' });
+  await expect(question).toContainText(`site.zip: ${downloaded.length} files, `);
+  // It fits the smallest phone, and a finger finds the buttons.
+  await page.setViewportSize({ width: 320, height: 640 });
+  expect(
+    await page.evaluate(() => {
+      const { scrollWidth, clientWidth } = document.documentElement;
+      return scrollWidth - clientWidth;
+    }),
+  ).toBe(0);
+  for (const control of await question.locator('button, a').all()) {
+    expect((await control.boundingBox())!.height).toBeGreaterThanOrEqual(hasTouch ? 44 : 24);
+  }
+
+  await replaceTheSite(page);
+  await page.getByRole('link', { name: 'Look at it' }).click();
+  await expect(page.getByText(HOURS)).toBeVisible();
+  await enter(page);
+  expect(await files()).toEqual(downloaded);
+
+  // The site that was there is one of the earlier versions.
+  const { generations } = await run(page, 'dev_list_generations', {});
+  await run(page, 'dev_rollback', { id: generations[1].id });
+  await page.goto('/news.html');
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('News');
 });
 
 test('put it online shows the places', async ({ page, context, isMobile }) => {

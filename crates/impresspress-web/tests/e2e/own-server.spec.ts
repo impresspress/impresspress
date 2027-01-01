@@ -18,12 +18,16 @@ import {
 } from './fixtures/owner-page';
 import {
   ARRIVED,
+  addressOfSite,
   changeThisSite,
+  chooseZip,
   goToPutOnline,
   handOver,
   isOnline,
   openPutOnline,
   pressPublishTheChange,
+  pressPutOnline,
+  replaceTheSite,
   run,
   says,
 } from './fixtures/pages-workspace';
@@ -242,6 +246,79 @@ async function putToSleep(page: Page) {
     await over;
   };
 }
+
+test('the zip of a live site opens here', async ({ page, site, folder, browser, baseURL }) => {
+  test.setTimeout(300_000);
+  await openPutOnline(page);
+  await siteFor(await page.context().newPage(), site, baseURL!);
+  const tab = await handOver(page, site);
+  await publish(tab, 1);
+  await write(await (await browser.newContext()).newPage(), site, 'A cake for twelve, please.');
+  const zip = await download(tab, folder, true);
+
+  // Another browser, which has the example.
+  const elsewhere = await (await browser.newContext({ baseURL })).newPage();
+  await bootServiceWorker(elsewhere);
+  await changeThisSite(elsewhere);
+  await rewrite(elsewhere, HOURS, 'Sunday: closed');
+  await goToPutOnline(elsewhere);
+  await elsewhere.goto('/b/dev/open');
+  await chooseZip(elsewhere, zip);
+  const question = elsewhere.getByRole('region', { name: 'Replace the site that is here?' });
+  await expect(question).toContainText(
+    `This zip was downloaded from localhost:${site.port}, version 1.`,
+  );
+  await expect(question).toContainText('The messages in this zip stay where they are.');
+  await replaceTheSite(elsewhere);
+  await elsewhere.goto('/');
+  await expect(elsewhere.getByText(HOURS)).toBeVisible();
+
+  // The messages are not here, and neither is where the site is online: no zip
+  // says where the pages go next.
+  await changeThisSite(elsewhere);
+  const { messages } = await run(elsewhere, 'site_read_messages', {});
+  expect(messages).toEqual([]);
+  expect((await run(elsewhere, 'site_places', {})).online).toBeNull();
+});
+
+test('going back past a zip asks before it replaces what is online', async ({
+  page,
+  site,
+  folder,
+  baseURL,
+}) => {
+  test.setTimeout(300_000);
+  await openPutOnline(page);
+  await siteFor(await page.context().newPage(), site, baseURL!);
+  const tab = await handOver(page, site);
+  await publish(tab, 1);
+  const zip = await download(tab, folder, false);
+  await publishesChange(page, tab, site, [HOURS, 'Sunday: closed'], 2);
+
+  /** Nothing is online from here, and the site asks for the tick. */
+  const isAnotherSite = async () => {
+    await goToPutOnline(page);
+    await expect(page.getByRole('heading', { name: 'Your site is online' })).toHaveCount(0);
+    // To the tab that is open.
+    await addressOfSite(page).fill(site.address);
+    await pressPutOnline(page, site);
+    await expect(heading(tab)).toHaveText('New pages for your site');
+    await replaceWholeSite(tab);
+  };
+  await page.goto('/b/dev/open');
+  await chooseZip(page, zip);
+  await replaceTheSite(page);
+  await isAnotherSite();
+  await publish(tab, 3);
+  await expect(says(page)).toHaveText(isOnline(site));
+
+  await changeThisSite(page);
+  const { generations } = await run(page, 'dev_list_generations', {});
+  await run(page, 'dev_rollback', { id: generations[1].id });
+  await isAnotherSite();
+  await publish(tab, 4);
+  await expect(says(page)).toHaveText(isOnline(site));
+});
 
 /** In a project of its own (`playwright.own-server.config.ts`). */
 test('the browser workspace sleeps for two minutes', async ({

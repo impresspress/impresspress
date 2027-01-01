@@ -199,7 +199,8 @@
 	margin: 0 0 var(--space-4);
 }
 
-.public-page #dev-guide a {
+.public-page #dev-guide a,
+.public-page #dev-download a {
 	color: var(--primary-button);
 }
 
@@ -393,6 +394,19 @@
 	display: flex;
 	flex-wrap: wrap;
 	gap: var(--space-3);
+}
+
+/* What the page says stands apart from what it is about. */
+#open-says:not(:empty),
+#open .dev-online__next + p {
+	margin-top: var(--space-4);
+}
+
+/* A way out like the buttons above it, and as easy to press. */
+#open-question > p > a {
+	display: inline-flex;
+	align-items: center;
+	min-height: var(--target-min);
 }
 
 /* ---- files ------------------------------------------------------------- */

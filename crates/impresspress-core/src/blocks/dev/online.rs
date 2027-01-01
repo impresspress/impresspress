@@ -22,7 +22,7 @@ use wafer_run::{context::Context, ConfigVar, InputType, Message, OutputStream, W
 use super::{
     contracts::{PlaceFit, PlaceId, Project, SiteFacts},
     export::Refusal,
-    page, places, repo, DevShared, ENTER_PATH,
+    open, page, places, repo, DevShared, ENTER_PATH,
 };
 use crate::ui::components::{Action, ActionTarget};
 
@@ -326,7 +326,8 @@ fn own_server(site: &SiteFacts, about: &About) -> Markup {
         // Hidden by the script on a phone.
         p #online-brought {
             "Did you make your site on another device, such as your phone? Then this browser does \
-             not have it. Take the zip that you brought, as it says below."
+             not have it. Take the zip that you brought, as it says below. Or "
+            a href=(open::PATH) { "open it here" } ", to go on with it in this browser."
         }
         @if site.files > 0 {
             @if project.online.is_some() {

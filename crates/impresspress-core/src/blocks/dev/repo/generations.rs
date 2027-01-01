@@ -242,8 +242,11 @@ pub struct NewGeneration {
 }
 
 /// `new` as the ledger's next row, in [`GenerationStatus::Staged`] and stamped
-/// now. Not stored yet: [`insert_op`] is the write that does.
-pub fn staged(new: &NewGeneration) -> GenerationRow {
+/// now, or right after `previous` where a clock that was set back says an
+/// earlier time than that one has. So what came first can be told from the
+/// times alone (`super::project`). Not stored yet: [`insert_op`] is the write
+/// that does.
+pub fn staged(new: &NewGeneration, previous: Option<&GenerationRow>) -> GenerationRow {
     GenerationRow {
         id: new.id.clone(),
         parent_id: new.parent_id.clone(),
@@ -252,7 +255,7 @@ pub fn staged(new: &NewGeneration) -> GenerationRow {
         site_manifest_json: new.site_manifest_json.clone(),
         block_manifest_json: new.block_manifest_json.clone(),
         manifest_sha256: new.manifest_sha256.clone(),
-        created_at: super::now(),
+        created_at: super::now_after(previous.map(|row| row.created_at.as_str())),
         activated_at: None,
         failure_message: None,
     }
@@ -275,7 +278,7 @@ pub fn insert_op(row: &GenerationRow) -> BatchWrite {
 /// activation stages through `super::stage_activation`.
 #[cfg(any(test, feature = "test-support"))]
 pub async fn insert(ctx: &dyn Context, new: &NewGeneration) -> Result<GenerationRow, WaferError> {
-    let row = staged(new);
+    let row = staged(new, None);
     db::create(ctx, TABLE, columns(&row)).await?;
     Ok(row)
 }

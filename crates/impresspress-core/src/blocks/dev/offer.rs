@@ -142,7 +142,8 @@ const PAGES_TOOLS: &[(&str, Option<&str>)] = &[
         Some(
             "List the versions of the site that are still kept, newest first, each as a \
              generation. Up to 20 are kept, and the oldest go first when a change needs their \
-             room. A generation whose `status` is `failed` carries `failure_message`, saying why \
+             room. A `cause` of `rollback` also stands for a site that your user opened from a \
+             zip. A generation whose `status` is `failed` carries `failure_message`, saying why \
              it failed.",
         ),
     ),
@@ -315,8 +316,8 @@ impl Offer {
     ///
     /// So is what the bar leads to: the workspace is a plain page for whoever
     /// has the site made ([`super::page`]), and there is one with the site's
-    /// messages ([`super::messages`]) and one about where it can go online
-    /// ([`super::online`]).
+    /// messages ([`super::messages`]), one about where it can go online
+    /// ([`super::online`]) and one that opens another site ([`super::open`]).
     #[cfg(feature = "block-dev")]
     pub const fn frames_site(self) -> bool {
         matches!(self, Self::Pages)
@@ -342,7 +343,11 @@ impl Offer {
             | Route::OnlineScript
             | Route::ApiPlaces
             | Route::ApiProject
-            | Route::ApiProjectWentOnline => self.frames_site(),
+            | Route::ApiProjectWentOnline
+            | Route::Open
+            | Route::OpenScript
+            | Route::ApiSiteFile
+            | Route::ApiSiteReplace => self.frames_site(),
             // A download that runs has the form's program with it.
             Route::ApiExportForm | Route::ApiExportWithChoice => !self.compiles(),
             Route::Page

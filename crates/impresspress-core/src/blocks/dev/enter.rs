@@ -31,7 +31,7 @@
 //! # Where it leads
 //!
 //! To the workspace, or to one of the places the bar over a site of pages has a
-//! link to ([`Place`]). `?to=` names the place and is no address, so
+//! link to ([`Place`]), or the one that opens a zip. `?to=` names the place and is no address, so
 //! nobody can send a visitor anywhere else with it. Whoever opens one of these
 //! without a session comes here first ([`page_for`]).
 //!
@@ -59,7 +59,8 @@ use wafer_core::clients::config;
 use wafer_run::{context::Context, Message, OutputStream, WaferError};
 
 use super::{
-    messages, no_store, no_store_db_error_internal, online, page, Offer, ENTER_PATH, ROUTE_PREFIX,
+    messages, no_store, no_store_db_error_internal, online, open, page, Offer, ENTER_PATH,
+    ROUTE_PREFIX,
 };
 use crate::{
     blocks::auth::{
@@ -92,6 +93,7 @@ enum Place {
     Messages,
     Online,
     Download,
+    Open,
 }
 
 impl Place {
@@ -102,6 +104,7 @@ impl Place {
             "messages" if offer.frames_site() => Self::Messages,
             "online" if offer.frames_site() => Self::Online,
             "download" if offer.frames_site() => Self::Download,
+            "open" if offer.frames_site() => Self::Open,
             _ => Self::Workspace,
         }
     }
@@ -113,6 +116,7 @@ impl Place {
             Self::Messages => "Opening the messages",
             Self::Online => "Opening \"Put it online\"",
             Self::Download => "Opening the download",
+            Self::Open => "Opening \"Open a site here\"",
         }
     }
 
@@ -122,6 +126,7 @@ impl Place {
             Self::Workspace => ROUTE_PREFIX.to_string(),
             Self::Messages => messages::PATH.to_string(),
             Self::Online => online::PATH.to_string(),
+            Self::Open => open::PATH.to_string(),
             Self::Download => format!("{ROUTE_PREFIX}#{}", page::DOWNLOAD_PANE_ID),
         }
     }
@@ -180,6 +185,7 @@ pub fn page_for(path: &str, offer: Offer) -> Option<String> {
         ROUTE_PREFIX => Some(ENTER_PATH.to_string()),
         messages::PATH => Some(format!("{ENTER_PATH}?to=messages")),
         online::PATH => Some(format!("{ENTER_PATH}?to=online")),
+        open::PATH => Some(format!("{ENTER_PATH}?to=open")),
         _ => None,
     }
 }

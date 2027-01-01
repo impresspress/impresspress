@@ -234,9 +234,10 @@ async fn entry(ctx: &TestContext, to: Option<&str>) -> String {
 }
 
 /// The links of the bar over a draft site lead through this page to four
-/// places. Anything else in `to` is not an address to go to.
+/// places, and the workspace to a fifth. Anything else in `to` is not an address
+/// to go to.
 #[tokio::test]
-async fn to_names_one_of_three_places_and_nothing_else() {
+async fn to_names_one_of_the_places_and_nothing_else() {
     const WORKSPACE: (&str, &str, &str) = (
         "Opening your workspace",
         "/b/dev",
@@ -259,11 +260,18 @@ async fn to_names_one_of_three_places_and_nothing_else() {
         "/b/auth/login?redirect=/b/dev%23dev-download",
     );
 
+    let open = (
+        "Opening &quot;Open a site here&quot;",
+        "/b/dev/open",
+        "/b/auth/login?redirect=/b/dev/open",
+    );
+
     let pages = sandbox_offering(Offer::Pages).await;
     for (to, (heading, place, sign_in)) in [
         (Some("messages"), messages),
         (Some("online"), online),
         (Some("download"), download),
+        (Some("open"), open),
         (None, WORKSPACE),
         (Some(""), WORKSPACE),
         (Some("//evil.example"), WORKSPACE),
@@ -287,7 +295,7 @@ async fn to_names_one_of_three_places_and_nothing_else() {
     // A sandbox that offers everything has none of them.
     let everything = sandbox().await;
     let plain = entry(&everything, None).await;
-    for to in ["messages", "online", "download"] {
+    for to in ["messages", "online", "download", "open"] {
         assert_eq!(entry(&everything, Some(to)).await, plain, "{to}");
     }
 }
@@ -333,6 +341,11 @@ async fn a_reload_without_a_session_comes_back_to_the_same_page() {
             "/b/dev/online",
             "/b/dev/enter?to=online",
             "/b/auth/login?redirect=%2Fb%2Fdev%2Fonline",
+        ),
+        (
+            "/b/dev/open",
+            "/b/dev/enter?to=open",
+            "/b/auth/login?redirect=%2Fb%2Fdev%2Fopen",
         ),
     ] {
         for (ctx, target) in [(&pages, entry_page), (&everything, login_page)] {
