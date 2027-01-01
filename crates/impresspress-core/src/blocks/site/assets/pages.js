@@ -80,6 +80,7 @@ const HAS_PAGES = 'impresspress-site:has-pages';
  * `[address, message]`.
  */
 const TOLD = 'impresspress-site:told';
+const MS_UNTIL_TOLD_AGAIN = 5000;
 
 /** `files` as the site is told of them, without their content. */
 function entries(files) {
@@ -159,12 +160,22 @@ export function newPages(page) {
   // What is said about pages while there are none.
   let expected = '';
 
-  /** Ask the sandbox for its pages, if this tab has or had to do with one. */
-  function expect() {
-    // A phone can have thrown the sandbox's page away, and then nobody heard it.
-    // It knows by the round whether this is news.
+  /**
+   * Say once more what the sandbox was last told of a publication. Its tab can
+   * have been at another page, or a phone have thrown it away, and then nobody
+   * heard it. It knows by the round whether this is news.
+   */
+  function tellAgain() {
     const told = JSON.parse(window.sessionStorage.getItem(TOLD));
     if (told && addresses.includes(told[0])) tell(window, told[0], 'published', told[1]);
+  }
+
+  /** Ask the sandbox for its pages, if this tab has or had to do with one. */
+  function expect() {
+    tellAgain();
+    window.setInterval(tellAgain, MS_UNTIL_TOLD_AGAIN);
+    // Nothing runs in a phone's tab any more soon after it is left.
+    document.addEventListener('visibilitychange', tellAgain);
     const ask = takeFiles({
       window,
       addresses,

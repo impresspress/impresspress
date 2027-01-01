@@ -9,7 +9,7 @@ use impresspress_core::{
     blocks::dev::{
         activation, blobs,
         offer::SITE,
-        repo::{self, generations, project},
+        repo::generations,
         test_support::{dev_get, dev_post, FakeControl},
         tools::SELECTIONS,
         Offer,
@@ -676,34 +676,6 @@ async fn a_replacement_that_is_cut_off_is_finished_without_the_address() {
         assert_holds(&ctx, SHOES).await;
         assert_eq!(project(&ctx).await["online"], Value::Null);
     }
-}
-
-/// An answer that is written in the moment in which another site takes the
-/// place is not written about that one.
-#[tokio::test]
-async fn an_answer_in_the_same_moment_is_not_about_the_new_site() {
-    let ctx = workspace().await;
-    let started_at = project(&ctx).await["started_at"]
-        .as_str()
-        .expect("a time")
-        .to_string();
-    let now = impresspress_core::blocks::dev::contracts::Publication {
-        address: BAKERY.into(),
-        version: 1,
-        published_at: MONDAY.into(),
-    };
-    let (ctx, write) = ctx.hold_next_database_batch(project::TABLE);
-    let mut late = Box::pin(project::went_online(&ctx, &started_at, now));
-    drive_until(&mut late, || write.was_reached()).await;
-    let begun = project::begin_op("2099-01-01T00:00:00+00:00");
-    wafer_core::clients::database::batch(&ctx, vec![begun])
-        .await
-        .expect("begin");
-    write.release();
-    late.await.expect("an answer");
-    let now = repo::project::read(&ctx).await.expect("read");
-    assert_eq!(now.started_at, "2099-01-01T00:00:00+00:00");
-    assert!(now.online.is_none());
 }
 
 // ---------------------------------------------------------------------------

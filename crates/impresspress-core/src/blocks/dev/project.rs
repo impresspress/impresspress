@@ -9,7 +9,7 @@
 use wafer_run::{context::Context, ErrorCode, InputStream, OutputStream};
 
 use super::{
-    contracts::{Project, Publication},
+    contracts::{Publication, WentOnline},
     files::read_body,
     no_store, no_store_db_error_internal, no_store_error, no_store_error_status,
     repo::project,
@@ -31,22 +31,22 @@ pub async fn handle_read(ctx: &dyn Context) -> OutputStream {
 
 /// `PATCH /b/dev/api/project`: the pages of this workspace are online.
 ///
-/// Answers what is remembered then, which is a later publication when this one
-/// is no news. A 409 says that the workspace holds another site by now.
+/// Answers what is remembered then, which is another publication when this one is
+/// no news. A 409 says that the workspace holds another site by now.
 pub async fn handle_went_online(ctx: &dyn Context, input: InputStream) -> OutputStream {
-    let Project { started_at, online } = match read_body(input).await {
-        Ok(project) => project,
+    let now: WentOnline = match read_body(input).await {
+        Ok(now) => now,
         Err(refusal) => return refusal,
     };
-    let Some(online) = online.filter(is_possible) else {
+    if !is_possible(&now.online) {
         return no_store_error(
             ErrorCode::InvalidArgument,
             "online has to be a publication: an address as a browser names an origin, with https \
              or on this computer, a version from 1 on, and the time that the site gave it",
         );
-    };
-    match project::went_online(ctx, &started_at, online).await {
-        Ok(project) if project.started_at == started_at => no_store().json(&project),
+    }
+    match project::went_online(ctx, &now).await {
+        Ok(project) if project.started_at == now.started_at => no_store().json(&project),
         Ok(_) => no_store_error_status(
             ErrorCode::FailedPrecondition,
             409,

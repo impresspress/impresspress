@@ -7,6 +7,7 @@
 // the script and the document name the same things is `online.rs`'s to test.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { isDeepStrictEqual } from 'node:util';
 import { pack } from '../../../../ui/assets/test/pack.mjs';
 import { start } from './load.mjs';
 
@@ -73,12 +74,14 @@ const workspace = (more) => ({ started_at: BEGAN, online: null, zip: zipOf(), is
 
 function answerAbout(store, { method, body } = {}) {
   if (method !== 'PATCH') return 200;
-  const { started_at, online } = JSON.parse(body);
+  const { started_at, online, after } = JSON.parse(body);
   if (started_at !== store.started_at) return 409;
   const last = store.online;
-  if (last?.address !== online.address || Date.parse(last.published_at) < Date.parse(online.published_at)) {
-    store.online = online;
-  }
+  const isNews =
+    last?.address === online.address
+      ? last.version < online.version || Date.parse(last.published_at) < Date.parse(online.published_at)
+      : isDeepStrictEqual(last, after);
+  if (isNews) store.online = online;
   return 200;
 }
 
@@ -623,6 +626,44 @@ test('a version that the workspace did not take is told it again', async () => {
   const again = page(LINUX, { store, kept });
   await again.says('published', BAKERY, asVersion(1, 3));
   assert.deepEqual(store.online, { address: BAKERY, version: 3, published_at: MONDAY });
+});
+
+test('a try of another address leaves the pages on their way to the first', async () => {
+  const store = workspace();
+  const kept = new Map();
+  const tab = page(LINUX, { store, kept });
+  const goesTo = async (address, round) => {
+    tab.paste(address);
+    tab.submit();
+    await tab.says('ready', address, { round });
+  };
+  await goesTo(BAKERY, 1);
+  await goesTo(WWW, 2);
+  // Back at the first, also after this page was loaded again.
+  tab.paste(BAKERY);
+  tab.submit();
+  const again = page(LINUX, { store, kept });
+  await again.says('published', BAKERY, asVersion(1, 1));
+  assert.deepEqual(store.online, { address: BAKERY, version: 1, published_at: MONDAY });
+  const { rounds } = JSON.parse(kept.get('impresspress-dev:hand-over'));
+  assert.deepEqual(rounds, { [BAKERY]: [], [WWW]: [{ round: 2, after: null }] });
+});
+
+test('an old answer of one site does not take the place of another', async () => {
+  const store = workspace();
+  const [first, second] = [page(LINUX, { store }), page(LINUX, { store })];
+  first.paste(BAKERY);
+  first.submit();
+  await first.says('ready', BAKERY, { round: 1 });
+  second.paste(WWW);
+  await publish(second, WWW, 2, 1, MONDAY);
+  const last = { address: WWW, version: 1, published_at: MONDAY };
+  await first.says('published', BAKERY, asVersion(1, 5, TUESDAY));
+  assert.deepEqual(store.online, last);
+  // Pages that are handed over from now on count.
+  await first.says('ready', BAKERY, { round: 2 });
+  await first.says('published', BAKERY, asVersion(2, 6, TUESDAY));
+  assert.deepEqual(store.online, { address: BAKERY, version: 6, published_at: TUESDAY });
 });
 
 test('the same is not said twice', () => {

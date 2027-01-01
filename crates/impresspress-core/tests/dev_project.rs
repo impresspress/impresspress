@@ -51,9 +51,21 @@ fn online(address: &str, version: i64, published_at: &str) -> Value {
 }
 
 /// Tell the workspace that `online` went online for the site that began at
-/// `started_at`: the status and the answer.
+/// `started_at`, with pages that were handed over just now: the status and the
+/// answer.
 async fn patch(ctx: &TestContext, started_at: &Value, online: Value) -> (u16, Value) {
-    let body = json!({"started_at": started_at, "online": online});
+    let after = project(ctx).await["online"].clone();
+    patch_after(ctx, started_at, online, after).await
+}
+
+/// The same with pages that were handed over when `after` was remembered.
+async fn patch_after(
+    ctx: &TestContext,
+    started_at: &Value,
+    online: Value,
+    after: Value,
+) -> (u16, Value) {
+    let body = json!({"started_at": started_at, "online": online, "after": after});
     let answer = ctx.dispatch_resolved_json(admin_msg("update", PROJECT), &body);
     let answer = collect_http_response(answer.await).await;
     let said = serde_json::from_slice(&answer.body).unwrap_or(Value::Null);
@@ -112,10 +124,26 @@ async fn an_answer_that_is_late_or_comes_twice_changes_nothing() {
         assert_eq!((status, &said["online"]), (200, &latest));
         assert_eq!(project(&ctx).await["online"], latest);
     }
-    // A site that was put back from a copy counts on from there.
-    let counted_on = online(BAKERY, 1, "2026-12-30T10:00:00+00:00");
-    patch(&ctx, &began, counted_on.clone()).await;
-    assert_eq!(project(&ctx).await["online"], counted_on);
+}
+
+/// Its clock was ahead once, or it was put back from a copy and counts on from
+/// there.
+#[tokio::test]
+async fn a_higher_version_or_a_later_time_is_news() {
+    for (last, next) in [
+        (
+            online(BAKERY, 1, "2031-01-01T00:00:00Z"),
+            online(BAKERY, 2, MONDAY),
+        ),
+        (online(BAKERY, 7, MONDAY), online(BAKERY, 2, TUESDAY)),
+    ] {
+        let ctx = workspace().await;
+        let began = project(&ctx).await["started_at"].clone();
+        for it in [last, next] {
+            patch(&ctx, &began, it.clone()).await;
+            assert_eq!(project(&ctx).await["online"], it);
+        }
+    }
 }
 
 /// Another site counts its versions for itself, and its clock is another one.
@@ -127,6 +155,21 @@ async fn another_address_takes_the_place_of_the_first() {
     let other = online("http://localhost:8090", 1, MONDAY);
     assert_eq!(patch(&ctx, &began, other.clone()).await.0, 200);
     assert_eq!(project(&ctx).await["online"], other);
+}
+
+/// Two tabs went to two sites, and the first is heard only after the second.
+#[tokio::test]
+async fn an_address_from_before_the_last_publication_changes_nothing() {
+    let ctx = workspace().await;
+    let began = project(&ctx).await["started_at"].clone();
+    let other = online("http://localhost:8090", 1, MONDAY);
+    patch(&ctx, &began, other.clone()).await;
+    let old = online(BAKERY, 7, TUESDAY);
+    for after in [Value::Null, online(BAKERY, 6, MONDAY)] {
+        let (status, said) = patch_after(&ctx, &began, old.clone(), after).await;
+        assert_eq!((status, &said["online"]), (200, &other));
+        assert_eq!(project(&ctx).await["online"], other);
+    }
 }
 
 #[tokio::test]

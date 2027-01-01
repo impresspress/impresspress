@@ -757,8 +757,8 @@ pub struct SitePlaces {
     pub places: Vec<PlaceFit>,
 }
 
-/// Response of `GET /b/dev/api/project` and both sides of `PATCH`: which site the
-/// workspace holds, and where it went online from here.
+/// Response of `GET` and `PATCH /b/dev/api/project`: which site the workspace
+/// holds, and where it went online from here.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Project {
@@ -768,8 +768,20 @@ pub struct Project {
     pub online: Option<Publication>,
 }
 
-/// A version of a site that runs on its owner's computer.
+/// Request of `PATCH /b/dev/api/project`: pages that were handed over are online.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WentOnline {
+    /// When the site was begun that the pages are of.
+    pub started_at: String,
+    /// What they are online as.
+    pub online: Publication,
+    /// What [`Project::online`] was when they were handed over.
+    pub after: Option<Publication>,
+}
+
+/// A version of a site that runs on its owner's computer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Publication {
     /// The address of that site.
