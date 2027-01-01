@@ -86,6 +86,8 @@ async fn build(ctx: &dyn Context, shared: &DevShared) -> Result<StatusResponse, 
         // sandbox that says why and one that does not.
         seed_error: seed::last_failure(ctx).await?,
         template,
+        // One more indexed singleton read.
+        online: repo::project::read(ctx).await?.online,
     })
 }
 

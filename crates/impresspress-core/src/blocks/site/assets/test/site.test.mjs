@@ -11,6 +11,7 @@ import { dateOf, describe, listOf, scripts, start } from './load.mjs';
 
 const SANDBOX = 'https://sandbox.impresspress.org';
 const CODE = `code_${'7'.repeat(32)}`;
+const ROOM = { max_files: 100, max_site_bytes: 10 * 1024 * 1024, max_file_bytes: 512 * 1024 };
 
 class StubElement {
   constructor(name) {
@@ -82,13 +83,13 @@ const BUTTONS = {
   enter: ['lost'],
   lost: ['open'],
   lostLink: ['open'],
-  open: ['undo', 'messages', 'download', 'zip', 'replace', 'leave'],
+  open: ['change', 'undo', 'messages', 'download', 'zip', 'replace', 'leave'],
   download: ['open'],
   zip: ['open'],
   bring: ['leaveOut'],
   messages: ['open', 'messages'],
   changes: ['open', 'drop'],
-  cannot: ['drop'],
+  cannot: ['change', 'drop'],
   undo: ['open'],
   replace: ['open'],
   failed: ['open'],
@@ -143,8 +144,10 @@ function open({
   opener = null,
   kept = new Map(),
   addresses = SANDBOX,
+  hasPopUps = true,
 } = {}) {
   const log = [];
+  const opened = [];
   const shown = [];
   const sent = [];
   const listeners = new Map();
@@ -197,11 +200,17 @@ function open({
       createElement: (name) => new StubElement(name),
       getElementById: (id) => {
         if (id === 'page') return page;
-        if (id === 'sandboxes') return { dataset: { addresses, builtIn: SANDBOX } };
+        if (id === 'sandboxes') {
+          return { dataset: { addresses, builtIn: SANDBOX, room: JSON.stringify(ROOM) } };
+        }
         return { content: { cloneNode: () => new StubState(id.replace('state-', '')) } };
       },
     },
     addEventListener: listen,
+    open(address, name) {
+      opened.push([address, name]);
+      return hasPopUps ? { focus() {} } : null;
+    },
     async fetch(address, { method, body }) {
       const name = `${method} ${address.replace(/^\/b\/site\/(api\/)?/, '')}`;
       log.push(name);
@@ -242,6 +251,7 @@ function open({
     window,
     log,
     sent,
+    opened,
     answers,
     kept,
     state,
@@ -1349,7 +1359,7 @@ test('an outdated start offers no way past', async () => {
     tab.find('[data-why]').textContent,
     sentence`^Version 3 has been online since ${DATE}, after these pages were started\. Publishing them now would undo it\.$`,
   );
-  assert.match(tab.find('[data-next]').textContent, /^Nothing was changed\. .*"Your site did not take the change\?"/);
+  assert.match(tab.find('[data-next]').textContent, /^Nothing was changed\. Press "Change this site"/);
   await tab.press('drop');
   assert.equal(tab.state(), 'open');
 
@@ -2255,7 +2265,7 @@ test('the page calls the sandbox by what the owner knows of it', () => {
   for (const [name, script] of Object.entries(scripts)) {
     const said = script.replace(/^\s*(\/\/|\/?\*).*$/gm, '').match(/'[^'\n]*'/g) ?? [];
     const named = said.filter((text) => /sandbox/i.test(text));
-    assert.deepEqual(named, name === 'pages.js' ? ["'sandboxes'"] : [], name);
+    assert.deepEqual(named, ['pages.js', 'outgoing.js'].includes(name) ? ["'sandboxes'"] : [], name);
   }
 });
 
@@ -2408,6 +2418,259 @@ test('a look that the owner is ahead of changes nothing', async () => {
   publication.come([401, { error: 'signed_out' }]);
   await sending;
   assert.equal(tab.state(), 'enter');
+});
+
+// ---------------------------------------------------------------------------
+// Change this site
+// ---------------------------------------------------------------------------
+
+/** The browser workspace, which asks the site for its pages. */
+function workspaceOf(tab) {
+  const got = [];
+  const source = { postMessage: (message, address) => got.push([address, message]) };
+  const say = (what, more, { origin = SANDBOX, ...others } = {}) =>
+    tab.fire('message', {
+      source,
+      origin,
+      data: { type: `impresspress-site:${what}`, protocol: 1, ...more },
+      ...others,
+    });
+  return { got, say, asks: (round, more) => say('ready', { round }, more) };
+}
+const inText = (message) =>
+  message.files.map((it) => [it.path, new TextDecoder().decode(it.bytes)]);
+
+test('the site is opened where it can be changed', async () => {
+  const { tab } = await site({ live: ['one', 'two'] });
+  const workspace = workspaceOf(tab);
+  tab.press('change');
+  // In the press itself: a browser opens no tab after it.
+  assert.deepEqual(tab.opened, [[`${SANDBOX}/b/dev/enter?to=change`, 'impresspress-build']]);
+  // By this name the workspace finds it again, to publish the change.
+  assert.equal(tab.window.name, 'impresspress-site');
+  assert.match(says(tab), /^Your site opens in another tab\./);
+
+  await workspace.asks(7);
+  const [[address, message]] = workspace.got;
+  assert.equal(address, SANDBOX);
+  const { type, protocol, round, base, published_at } = message;
+  assert.deepEqual(
+    { type, protocol, round, base, published_at },
+    { type: 'impresspress-site:files', protocol: 1, round: 7, base: 3, published_at: DATE },
+  );
+  assert.deepEqual(inText(message), [
+    ['0.html', 'one'],
+    ['1.html', 'two'],
+  ]);
+  await workspace.say('received');
+  assert.match(says(tab), /What is online stays as it is until you publish the change\.$/);
+});
+
+test('it answers only the listed address', async () => {
+  const { tab } = await site({ live: ['one'], addresses: `${SANDBOX} https://second.example` });
+  const workspace = workspaceOf(tab);
+  await tab.press('change');
+  for (const [n, origin] of [
+    'https://evil.example',
+    'https://sandbox.impresspress.org.evil.example',
+    'http://sandbox.impresspress.org',
+    'https://sandbox.impresspress.org:8443',
+    'https://second.example',
+    'https://bakery.example',
+    'null',
+  ].entries()) {
+    await workspace.asks(n, { origin });
+  }
+  await workspace.asks(20, { source: null });
+  await workspace.asks(21, { data: { type: 'impresspress-site:ready', protocol: 2, round: 21 } });
+  assert.deepEqual(workspace.got, []);
+  await workspace.asks(22);
+  assert.equal(workspace.got.length, 1);
+});
+
+test('a round is answered once', async () => {
+  const { tab } = await site({ live: ['one'] });
+  const workspace = workspaceOf(tab);
+  await tab.press('change');
+  await Promise.all([workspace.asks(7), workspace.asks(7)]);
+  await workspace.asks(7);
+  assert.deepEqual(workspace.got.map(([, it]) => it.round), [7]);
+  // The workspace was loaded again, and asks anew.
+  await workspace.asks(8);
+  assert.deepEqual(workspace.got.map(([, it]) => it.round), [7, 8]);
+});
+
+test('the files are the live ones', async () => {
+  const { tab, at } = await site({ live: ['one'] });
+  const workspace = workspaceOf(tab);
+  // New pages wait here, which nobody published.
+  await tab.hand(handOver(3, 'not online'));
+  assert.equal(tab.state(), 'changes');
+  await workspace.asks(7);
+  assert.deepEqual(inText(workspace.got[0][1]), [['0.html', 'one']]);
+  await submit(tab);
+  assert.equal(at.live.number, 4);
+  await workspace.asks(8);
+  const [, latest] = workspace.got[1];
+  assert.equal(latest.base, 4);
+  assert.deepEqual(inText(latest), [['0.html', 'not online']]);
+  // No message of a visitor is asked for on the way.
+  assert.ok(!names(tab).some((name) => name.includes('messages') || name.includes('download')));
+});
+
+test('what this page put online since the press is what goes over', async () => {
+  const publishes = async (tab) => {
+    await tab.hand(handOver(3, 'two'));
+    await submit(tab);
+  };
+  const undoes = async (tab) => {
+    await tab.press('undo');
+    await submit(tab);
+  };
+  for (const changes of [publishes, undoes]) {
+    for (const isShown of [true, false]) {
+      const { tab, at } = await site({ live: ['one'], undo_to: { number: 2, published_at: DATE } });
+      at.gone.set(2, { back_to: 1, files: at.live.files });
+      const workspace = workspaceOf(tab);
+      const { 'GET versions': versions, 'POST versions': publish } = tab.answers;
+      // The page may fail to hear what is online by now.
+      const isDone = () => {
+        if (!isShown) tab.answers['GET versions'] = [500];
+      };
+      tab.answers['POST versions'] = (...asked) => {
+        isDone();
+        return publish(...asked);
+      };
+      tab.answers['POST undo'] = async () => {
+        isDone();
+        await at.undo();
+        return [201, at.live];
+      };
+      await tab.press('change');
+      await changes(tab);
+      assert.equal(at.live.number, 4);
+      tab.answers['GET versions'] = versions;
+      await workspace.asks(7);
+      assert.equal(workspace.got[0][1].base, 4, `${changes.name} ${isShown}`);
+    }
+  }
+});
+
+test('what another device put online since the press is what goes over', async () => {
+  const { tab, at } = await site({ live: ['one'], undo_to: { number: 2, published_at: DATE } });
+  const workspace = workspaceOf(tab);
+  await tab.press('change');
+  await at.publish('one');
+  await tab.press('undo');
+  await tab.press('open');
+  await workspace.asks(7);
+  assert.equal(workspace.got[0][1].base, 4);
+});
+
+test('the files of the press go over while nothing else is online', async () => {
+  const { tab } = await site({ live: ['one'], undo_to: { number: 2, published_at: DATE } });
+  const workspace = workspaceOf(tab);
+  await tab.press('change');
+  await tab.press('undo');
+  await tab.press('open');
+  const before = names(tab).length;
+  await workspace.asks(7);
+  assert.equal(workspace.got.length, 1);
+  assert.equal(names(tab).length, before, 'they were read at the press');
+});
+
+test('a tab that was loaded again still answers', async () => {
+  const { tab } = await site({ live: ['one'] });
+  const workspace = workspaceOf(tab);
+  await workspace.asks(7);
+  assert.equal(workspace.got.length, 1);
+  assert.equal(says(tab), '', 'nobody pressed anything here');
+});
+
+test('with nothing online there is nothing to change', async () => {
+  const { tab } = await site();
+  assert.equal(tab.find('[data-do=change]').isGone, true);
+});
+
+test('pages that are older than what is online lead to a change of that', async () => {
+  const { tab } = await site({ live: ['one'] });
+  await tab.hand(handOver(2, 'two'));
+  assert.equal(tab.state(), 'cannot');
+  assert.equal(tab.find('[data-do=drop]').className, 'quiet');
+  const pressed = tab.press('change');
+  assert.equal(tab.opened.length, 1);
+  await pressed;
+  assert.equal(tab.state(), 'open');
+  assert.match(says(tab), /^Your site opens in another tab\./);
+});
+
+test('pages that break a rule have no such way', async () => {
+  const { tab } = await site({ live: ['one'] });
+  const check = tab.answers['POST check'];
+  tab.answers['POST check'] = async (...asked) => {
+    const [status, body] = await check(...asked);
+    return [status, { ...body, refused: ['a.js is not one of those.'] }];
+  };
+  await tab.hand(handOver(3, 'two'));
+  assert.equal(tab.state(), 'cannot');
+  assert.equal(tab.find('[data-do=change]').isGone, true);
+});
+
+test('a tab that the browser does not open is said, and the pages stay', async () => {
+  const { tab } = await site({ live: ['one'], hasPopUps: false });
+  await tab.press('change');
+  assert.match(says(tab), /Allow pop-up windows for this page and press again\.$/);
+  await tab.hand(handOver(2, 'two'));
+  await tab.press('change');
+  assert.equal(tab.state(), 'cannot');
+  assert.match(says(tab), /Allow pop-up windows/);
+});
+
+test('a site that is too large for a browser opens none', async () => {
+  const { tab } = await site({ live: Array.from({ length: 101 }, (_, n) => `${n}`) });
+  await tab.press('change');
+  assert.deepEqual(tab.opened, []);
+  assert.match(
+    says(tab),
+    /^Your site is too large to change in a browser: it has 101 files, and there is room for at most 100 files with 10 MB together, and for 512 KB in one of them\. Press "Download the site"/,
+  );
+  const large = await site({ live: ['x'.repeat(512 * 1024 + 1)] });
+  await large.tab.press('change');
+  assert.deepEqual(large.tab.opened, []);
+});
+
+test('whoever is signed out meanwhile signs in, and the next question is answered', async () => {
+  const { tab, at } = await site({ live: ['one'] });
+  const workspace = workspaceOf(tab);
+  at.signedIn = false;
+  await tab.press('change');
+  await workspace.asks(7);
+  assert.equal(tab.state(), 'enter');
+  assert.match(says(tab), /^You were signed out\./);
+  const before = names(tab).length;
+  await workspace.asks(7);
+  assert.deepEqual(workspace.got, []);
+  assert.equal(names(tab).length, before, 'nothing is asked of the site until then');
+  await submit(tab);
+  await workspace.asks(7);
+  assert.equal(workspace.got.length, 1);
+});
+
+test('a site that cannot be read is said, and the next press reads it', async () => {
+  const { tab } = await site({ live: ['one'] });
+  const workspace = workspaceOf(tab);
+  const files = tab.answers['GET files'];
+  for (const nothing of [undefined, () => [404, { error: 'not_found' }]]) {
+    tab.answers['GET files'] = nothing;
+    await tab.press('change');
+    await workspace.asks(nothing ? 7 : 6);
+    assert.deepEqual(workspace.got, []);
+    assert.match(says(tab), /^Your site could not be read/);
+  }
+  tab.answers['GET files'] = files;
+  await tab.press('change');
+  await workspace.asks(8);
+  assert.equal(workspace.got.length, 1);
 });
 
 // ---------------------------------------------------------------------------

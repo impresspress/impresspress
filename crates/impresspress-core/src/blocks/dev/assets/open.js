@@ -5,13 +5,8 @@
 // A zip is somebody else's file: what it says of itself is shown as text, and
 // where it came from is never taken for where this site goes.
 
+import { inWords, listed, named, putHere, whyNot } from './replace.js';
 import { ZipRefused, amountOf, canReadZips, readZip } from './unzip.js';
-
-const REPLACE = '/b/dev/api/site/replace';
-const FILES = '/b/dev/api/site/files/';
-
-/** How often files are sent that are not there yet. */
-const ROUNDS = 3;
 
 const TOO_OLD =
   'This browser is too old to open a zip. Update it, or use the newest Chrome, Edge, Firefox or ' +
@@ -20,12 +15,6 @@ const NO_ZIP = 'This is not a zip. Choose the file that ends in .zip, before it 
 const READING = 'Reading the zip.';
 const REPLACING = 'Putting the site here.';
 const NOT_KEPT = 'This site cannot be opened here, and nothing was replaced:';
-const CHANGED =
-  'The site that is here was changed meanwhile, in another tab or by an assistant. Nothing was ' +
-  'replaced. If you still want to replace it, press again.';
-const SIGNED_OUT = 'You have to sign in again first. Nothing was replaced.';
-const SIGN_IN = 'Sign in in a new tab';
-const THEN_PRESS = ', then press again here.';
 const NO_ROOM =
   'There is no room for this site in this browser. Nothing was replaced. Open it in another ' +
   'browser, or at your own site.';
@@ -36,13 +25,6 @@ const NO_ANSWER =
 const takes = (limits) =>
   `In this browser a site has at most ${amountOf(limits)}. Your own site can take more: open the ` +
   'zip there.';
-
-const many = (count) => `${count.toLocaleString()} ${count === 1 ? 'file' : 'files'}`;
-
-const sizeOf = (bytes) =>
-  bytes < 1024 * 1024
-    ? `${Math.max(1, Math.round(bytes / 1024))} KB`
-    : `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 
 /** Whether `file` begins as a zip does. One that cannot be read does not. */
 async function isZip(file) {
@@ -62,11 +44,6 @@ function hostOf(address) {
   } catch {
     return null;
   }
-}
-
-async function sha256(bytes) {
-  const digest = await crypto.subtle.digest('SHA-256', bytes);
-  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
 export function start(window) {
@@ -108,14 +85,8 @@ export function start(window) {
     if (parts.length > 0) says.scrollIntoView({ block: 'nearest' });
   }
 
-  function named(element, text) {
-    const it = document.createElement(element);
-    it.textContent = text;
-    return it;
-  }
-
   function list(sentences) {
-    refused.replaceChildren(...sentences.map((sentence) => named('li', sentence)));
+    refused.replaceChildren(...sentences.map((sentence) => named(document, 'li', sentence)));
     refused.hidden = sentences.length === 0;
   }
 
@@ -123,29 +94,24 @@ export function start(window) {
   function explain(file, error) {
     if (!(error instanceof ZipRefused)) throw error;
     // A `bdi`, so that its letters move no others.
-    const about = error.path ? [' ', named('bdi', error.path)] : [];
-    say(named('bdi', file.name), ': ', error.message, ...about);
+    const about = error.path ? [' ', named(document, 'bdi', error.path)] : [];
+    say(named(document, 'bdi', file.name), ': ', error.message, ...about);
   }
 
   async function read(file) {
     if (!(await isZip(file))) throw new ZipRefused(NO_ZIP);
     const zip = await readZip(file, limits, takes);
-    const listed = [];
-    for (const { path, bytes } of zip.files) {
-      listed.push({ path, bytes, sha256: await sha256(bytes), size: bytes.byteLength });
-    }
-    return { ...zip, files: listed };
+    return { ...zip, files: await listed(zip.files) };
   }
 
   function askAbout(file, zip) {
     files = zip.files;
     name.textContent = file.name;
-    const bytes = files.reduce((sum, it) => sum + it.size, 0);
-    size.textContent = `${many(files.length)}, ${sizeOf(bytes)}`;
+    size.textContent = inWords(files);
     const host = zip.from && hostOf(zip.from.address);
     from.replaceChildren(
       ...(host
-        ? ['This zip was downloaded from ', named('bdi', host), `, version ${zip.from.version}.`]
+        ? ['This zip was downloaded from ', named(document, 'bdi', host), `, version ${zip.from.version}.`]
         : []),
     );
     from.hidden = !host;
@@ -178,46 +144,6 @@ export function start(window) {
     else explain(file, error);
   });
 
-  /** Send those of the files whose fingerprints are `missing`. */
-  async function send(missing) {
-    const wanted = new Map(files.map((file) => [file.sha256, file]));
-    let sent = 0;
-    for (const sha of missing) {
-      say(`${REPLACING} ${sent.toLocaleString()} of ${many(missing.length)}.`);
-      const answer = await window.fetch(FILES + sha, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/octet-stream' },
-        body: wanted.get(sha).bytes,
-      });
-      if (!answer.ok) return answer;
-      sent += 1;
-    }
-    return null;
-  }
-
-  /** The last answer, once there is nothing more to send. */
-  async function replace() {
-    const body = JSON.stringify({
-      expected_site_sha256: here,
-      files: files.map(({ path, sha256: sha, size: bytes }) => ({
-        path,
-        sha256: sha,
-        size: bytes,
-      })),
-    });
-    for (let round = 0; ; round += 1) {
-      const answer = await window.fetch(REPLACE, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body,
-      });
-      const said = await answer.json().catch(() => null);
-      if (said?.error !== 'missing' || round === ROUNDS) return { status: answer.status, said };
-      const stopped = await send(said.files);
-      if (stopped) return { status: stopped.status, said: null };
-    }
-  }
-
   function show({ status, said }) {
     if (status === 200) {
       say();
@@ -225,21 +151,13 @@ export function start(window) {
       question.hidden = true;
       done.hidden = false;
       isHere.focus();
-    } else if (said?.error === 'changed') {
-      here = said.here;
-      say(CHANGED);
     } else if (said?.error === 'refused') {
       question.hidden = true;
-      say(named('bdi', name.textContent), ': ', NOT_KEPT);
+      say(named(document, 'bdi', name.textContent), ': ', NOT_KEPT);
       list(said.refused);
-    } else if (status === 401 || status === 403) {
-      const link = named('a', SIGN_IN);
-      link.href = '/b/dev/enter';
-      link.target = '_blank';
-      link.rel = 'noopener';
-      say(`${SIGNED_OUT} `, link, THEN_PRESS);
     } else {
-      say(status === 507 ? NO_ROOM : NO_ANSWER);
+      here = said?.here ?? here;
+      say(...whyNot(document, { status, said }, { noRoom: NO_ROOM, noAnswer: NO_ANSWER }));
     }
   }
 
@@ -248,7 +166,8 @@ export function start(window) {
     chosen.disabled = true;
     say(REPLACING);
     try {
-      show(await replace());
+      const progress = (sent) => say(`${REPLACING} ${sent}`);
+      show(await putHere(window, { here, files, from: null, progress }));
     } catch {
       say(NO_ANSWER);
     }

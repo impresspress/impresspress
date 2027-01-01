@@ -1,15 +1,17 @@
 //! `POST /b/dev/api/site/files/{sha256}` and `POST /b/dev/api/site/replace`:
 //! another site takes the place of the one that is here.
 //!
-//! For the page that opens a zip ([`super::open`]), once somebody has said yes
-//! to it. No tool does either. The page sends the files first, each under the
-//! fingerprint of its content, which changes nothing of the site. Then it sends
-//! the list of them, and everything that can be wrong with a site is asked of
-//! all of it before any of it is there. What takes the place is one version,
-//! which goes live whole or not at all ([`ActivationIntent::Replace`]).
+//! For the pages that open a zip ([`super::open`]) and that take a site which is
+//! online ([`super::change`]), once somebody has said yes to it. No tool does
+//! either. The page sends the files first, each under the fingerprint of its
+//! content, which changes nothing of the site. Then it sends the list of them,
+//! and everything that can be wrong with a site is asked of all of it before any
+//! of it is there. What takes the place is one version, which goes live whole or
+//! not at all ([`ActivationIntent::Replace`]).
 //!
-//! The answer is the project that begins with it: where the earlier site went
-//! online is nothing that this one knows ([`repo::project`]).
+//! The answer is the project that begins with it ([`repo::project`]). Where the
+//! earlier site went online is nothing that this one knows. One that is online
+//! brings its own address and version, and they are written together with it.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -26,7 +28,8 @@ use super::{
     generation::{self, SiteManifest},
     no_store, no_store_db_error_internal,
     offer::SITE,
-    repo::generations::GenerationCause,
+    project::{impossible, is_possible},
+    repo::{generations::GenerationCause, project},
     room::{self, NoRoom},
     workspace::{self, FileEntry, Workspace, SITE_PREFIX},
     DevShared,
@@ -43,15 +46,13 @@ pub const FILE_PATH: &str = "/b/dev/api/site/files/{sha256}";
 /// Where the site is replaced.
 pub const PATH: &str = "/b/dev/api/site/replace";
 
-/// The fingerprint of `site`: its paths and contents, and not when or how it
-/// came here. A change that is saved has another one, online or not.
-fn fingerprint(site: &SiteManifest) -> Result<String, WaferError> {
-    Ok(blobs::sha256_hex(
-        generation::canonical_text(site)?.as_bytes(),
-    ))
+/// The fingerprint of `site`. A change that is saved has another one, online or
+/// not.
+pub(super) fn fingerprint(site: &SiteManifest) -> Result<String, WaferError> {
+    Ok(project::fingerprint(&generation::canonical_text(site)?))
 }
 
-fn site_of(ws: &Workspace) -> SiteManifest {
+pub(super) fn site_of(ws: &Workspace) -> SiteManifest {
     SiteManifest {
         files: workspace::site_manifest(ws),
     }
@@ -211,10 +212,14 @@ pub async fn handle(
     let ReplaceSiteRequest {
         expected_site_sha256,
         files,
+        from,
     } = match read_body(input).await {
         Ok(request) => request,
         Err(refusal) => return refusal,
     };
+    if from.as_ref().is_some_and(|from| !is_possible(from)) {
+        return impossible("from");
+    }
     let mut files: Vec<FileEntry> = files
         .into_iter()
         .map(|file| FileEntry {
@@ -256,6 +261,7 @@ pub async fn handle(
     let intent = ActivationIntent::Replace {
         expected,
         site: site.clone(),
+        from: from.clone(),
     };
     let outcome = activation::request(
         ctx,
@@ -273,17 +279,23 @@ pub async fn handle(
     match generation::load(ctx, &live.id).await {
         Ok((_, manifest)) if manifest.site == site => no_store().json(&Project {
             started_at: live.created_at,
-            online: None,
+            online: from,
         }),
         Ok(_) => changed(ctx).await,
         Err(e) => no_store_db_error_internal(e, "site replace: reading it back failed"),
     }
 }
 
-/// Something else is here than what the person was asked about: what it is now.
+/// Something else is here than what the person was asked about: what it is now,
+/// and where that is online.
 async fn changed(ctx: &dyn Context) -> OutputStream {
-    match here(ctx).await {
-        Ok(here) => refused(409, serde_json::json!({"error": "changed", "here": here})),
+    let now = async {
+        let here = here(ctx).await?;
+        let online = project::read(ctx).await?.online;
+        Ok::<_, WaferError>(serde_json::json!({"error": "changed", "here": here, "online": online}))
+    };
+    match now.await {
+        Ok(now) => refused(409, now),
         Err(e) => no_store_db_error_internal(e, "site replace: reading what is here failed"),
     }
 }

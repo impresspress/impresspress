@@ -38,10 +38,8 @@ const AFTER_THE_ZIP =
 const NO_START_PAGE =
   'These pages have no start page (index.html), so the address of your site will show nothing.';
 const NOT_TAKEN_OVER =
-  'Nothing was changed. Look at what is online now, and put what you want to keep of it into your ' +
-  'pages too. Then go to the page "Put it online" where you built your site, open "Your site did ' +
-  'not take the change?" and press the button there. Your pages then replace everything that is ' +
-  'online, once you say so here.';
+  'Nothing was changed. Press "Change this site" to start from what is online now, and make your ' +
+  'change there again. Your pages stay where you built them until you agree to replace them.';
 const ALREADY_ONLINE = 'Nothing changed: these pages are already online.';
 const TAKES_LONG =
   'This takes unusually long. You can go on waiting, or load this page again. That is safe: ' +
@@ -389,13 +387,17 @@ export function newPages(page) {
           'were started. Publishing them now would undo it.',
         refused: [],
         next: NOT_TAKEN_OVER,
+        isOlder: true,
       });
     }
     showChanges(mine, live, check, start);
   }
 
-  function showWhyNot(mine, { why, refused, next }) {
+  function showWhyNot(mine, { why, refused, next, isOlder = false }) {
     page.show('cannot');
+    // Only then the site as it is online is what to start from.
+    if (isOlder) find('[data-do=drop]').className = 'quiet';
+    else find('[data-do=change]').remove();
     shown = { mine };
     find('[data-from]').textContent = origin(mine);
     find('[data-why]').textContent = why;

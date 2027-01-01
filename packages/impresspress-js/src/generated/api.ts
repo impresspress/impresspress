@@ -3664,6 +3664,23 @@ export interface paths {
                              */
                             offer: string;
                             /**
+                             * @description Where the site is online, when it is the real one of your user: then
+                             *     change only what they ask for. They put each change online themselves, on
+                             *     the page `/b/dev/online` with "Publish the change". Null while nothing of it
+                             *     is online.
+                             */
+                            online: {
+                                /** @description The address of that site. */
+                                address: string;
+                                /** @description When that was, as the site says it. */
+                                published_at: string;
+                                /**
+                                 * Format: int64
+                                 * @description The number that the site gave the version.
+                                 */
+                                version: number;
+                            } | null;
+                            /**
                              * Format: uint64
                              * @description Bumped on every runtime rebuild; the page refreshes tool registrations
                              *     when it changes.

@@ -398,12 +398,16 @@
 
 /* What the page says stands apart from what it is about. */
 #open-says:not(:empty),
-#open .dev-online__next + p {
+#change-says:not(:empty),
+#open .dev-online__next + p,
+#change .dev-online__next + p,
+#change-question > div + p {
 	margin-top: var(--space-4);
 }
 
 /* A way out like the buttons above it, and as easy to press. */
-#open-question > p > a {
+#open-question > p > a,
+#change-question > p > a {
 	display: inline-flex;
 	align-items: center;
 	min-height: var(--target-min);

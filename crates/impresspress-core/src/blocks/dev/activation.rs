@@ -98,6 +98,8 @@ use wafer_run::{context::Context, WaferError};
 use wafer_run::{ErrorCode, OutputStream};
 
 #[cfg(feature = "block-dev")]
+use super::contracts::Publication;
+#[cfg(feature = "block-dev")]
 use super::control::GenerationAnnouncement;
 use super::{
     blobs,
@@ -373,6 +375,8 @@ pub enum ActivationIntent {
         expected: SiteManifest,
         /// The one that takes its place.
         site: SiteManifest,
+        /// Where that one is online, if it comes from there.
+        from: Option<Publication>,
     },
     /// Generation 0, imported from the seed bundle at a start.
     ///
@@ -423,6 +427,8 @@ struct Composed {
     cause: GenerationCause,
     /// Which site it is of ([`GenerationRow::brought_by`]).
     brought_by: Option<String>,
+    /// Where the other site is online that it brings, if it comes from there.
+    from: Option<Publication>,
     /// Whether nobody may edit the workspace until it is live.
     holds: bool,
 }
@@ -455,7 +461,7 @@ async fn compose(
         // another than each that is known.
         None => state.was_ever_live().then(|| id.to_string()),
     };
-    let mut holds = false;
+    let (mut online_at, mut holds) = (None, false);
     let manifest = match intent {
         ActivationIntent::SiteOnly => {
             GenerationManifest::staged(workspace_site(ctx, held).await?, active_blocks())
@@ -474,11 +480,16 @@ async fn compose(
             brought_by = its;
             GenerationManifest::staged(target.site, target.blocks)
         }
-        ActivationIntent::Replace { expected, site } => {
+        ActivationIntent::Replace {
+            expected,
+            site,
+            from,
+        } => {
             let here = workspace_site(ctx, held).await?;
             let is_agreed = here == expected || here == site;
             if is_agreed {
                 brought_by = Some(id.to_string());
+                online_at = from;
                 holds = true;
             } else {
                 cause = GenerationCause::SiteWrite;
@@ -499,6 +510,7 @@ async fn compose(
         rows,
         cause,
         brought_by,
+        from: online_at,
         holds,
     })
 }
@@ -825,6 +837,7 @@ async fn activate(
         rows,
         cause,
         brought_by,
+        from,
         holds,
     } = compose(
         ctx,
@@ -887,6 +900,8 @@ async fn activate(
             manifest: &manifest,
             previous: previous.as_ref(),
             state: &state,
+            #[cfg(feature = "block-dev")]
+            from: from.as_ref(),
         },
         held,
         live_site,
@@ -909,6 +924,9 @@ struct Staged<'a> {
     previous: Option<&'a (GenerationRow, GenerationManifest)>,
     /// The journal as it was before this activation wrote to it.
     state: &'a RuntimeState,
+    /// Where the other site is online that it brings, if it comes from there.
+    #[cfg(feature = "block-dev")]
+    from: Option<&'a Publication>,
 }
 
 impl Staged<'_> {
@@ -1079,6 +1097,7 @@ impl<'a> Run<'a> {
             manifest,
             previous,
             state,
+            ..
         } = self.staged;
         let previous_manifest = previous.map(|(_, manifest)| manifest);
 
@@ -1179,7 +1198,7 @@ impl<'a> Run<'a> {
         // address of another.
         #[cfg(feature = "block-dev")]
         if self.staged.begins() {
-            also.push(repo::project::begin_op(&row.created_at));
+            also.push(repo::project::begin_op(row, self.staged.from));
         }
         repo::commit_activation(
             self.ctx,
@@ -1477,6 +1496,9 @@ async fn settle(
                 manifest,
                 previous,
                 state,
+                // It does not go live.
+                #[cfg(feature = "block-dev")]
+                from: None,
             };
             let undone = undo(ctx, held, staged, Changed::default()).await;
             let reason = match (&row.failure_message, &undone) {
@@ -1772,6 +1794,9 @@ pub async fn converge_on_boot(
                         manifest: &manifest,
                         previous: previous.as_ref(),
                         state: &state,
+                        // Nothing says it any more, so the next publish asks.
+                        #[cfg(feature = "block-dev")]
+                        from: None,
                     },
                     None,
                     None,

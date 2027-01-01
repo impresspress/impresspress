@@ -130,6 +130,7 @@ test('pages that somebody was faster than are not published', async ({ page, sit
     tab.getByText(/^Version 2 has been online since .* Publishing them now would undo it\.$/),
   ).toBeVisible();
   await expect(button(tab, 'Publish')).toHaveCount(0);
+  await expect(button(tab, 'Change this site')).toBeVisible();
   await isFitForAPhone(tab);
   expect(await online(tab, site)).toBe('Theirs');
   await button(tab, 'Go to my site').click();
@@ -139,6 +140,67 @@ test('pages that somebody was faster than are not published', async ({ page, sit
   await send(page, 1, pagesOf('Theirs'));
   await expect(status(tab)).toHaveText('Nothing changed: these pages are already online.');
   expect((await heard(page)).at(-1)?.version).toBe(2);
+});
+
+/** What the tab `opened` gets when it asks the one that opened it for pages in `round`. */
+const asks = (opened: Page, round: number) =>
+  opened.evaluate(async (round) => {
+    const got: { base: number; round: number; files: [string, string][] }[] = [];
+    const listen = ({ data }: MessageEvent) => {
+      if (data.type !== 'impresspress-site:files') return;
+      const files = data.files.map((it: { path: string; bytes: ArrayBuffer }) => [
+        it.path,
+        new TextDecoder().decode(it.bytes),
+      ]);
+      got.push({ base: data.base, round: data.round, files });
+    };
+    window.addEventListener('message', listen);
+    // Twice, as a tab finds it that slept.
+    for (let n = 0; n < 2; n += 1) {
+      window.opener.postMessage({ type: 'impresspress-site:ready', protocol: 1, round }, '*');
+    }
+    await new Promise((done) => setTimeout(done, 2000));
+    window.removeEventListener('message', listen);
+    return got;
+  }, round);
+
+test('what is online goes to the workspace, and nothing else does', async ({
+  page,
+  site,
+  sandbox,
+}) => {
+  await siteFor(page, site, sandbox);
+  await openSandbox(page, site, sandbox, null, [{ path: 'index.html', text: 'First' }]);
+  const tab = await putOnline(page);
+  await expect(heading(tab)).toHaveText('New pages for your site');
+  await publish(tab, 1);
+  // These wait for the owner, and are not online.
+  await send(page, 1, [{ path: 'index.html', text: 'Waiting' }]);
+  await expect(heading(tab)).toHaveText('New pages for your site');
+
+  const owner = await page.context().newPage();
+  await owner.goto(`${site.address}/b/site`);
+  await expect(button(owner, 'Change this site')).toBeVisible();
+  await isFitForAPhone(owner);
+  const opens = owner.waitForEvent('popup');
+  await button(owner, 'Change this site').click();
+  const there = await opens;
+  await there.waitForURL(`${sandbox}/b/dev/enter?to=change`);
+  const live = { base: 1, files: [['index.html', 'First']] };
+  expect(await asks(there, 7)).toEqual([{ ...live, round: 7 }]);
+  // The first tab of the workspace is loaded again, and asks anew.
+  await there.reload();
+  expect(await asks(there, 7)).toEqual([]);
+  expect(await asks(there, 8)).toEqual([{ ...live, round: 8 }]);
+
+  // Another page in that tab gets nothing.
+  await there.context().route('https://other.example/', (route) =>
+    route.fulfill({ contentType: 'text/html', body: 'Another page' }),
+  );
+  // By a link: a browser that is told an address leaves the opener behind.
+  await there.evaluate(() => window.location.assign('https://other.example/'));
+  await expect(there.getByText('Another page')).toBeVisible();
+  expect(await asks(there, 9)).toEqual([]);
 });
 
 test('a tab that is loaded again gets the pages again', async ({ page, site, sandbox }) => {

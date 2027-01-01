@@ -1,7 +1,7 @@
 //! The `/b/dev` page's own static assets — its script, its stylesheet and the
 //! compiler adapter that script imports — the scripts of the pages with a site's
-//! messages, about going online and for opening a zip, and the script of the bar
-//! over a site of pages.
+//! messages, about going online, for opening a zip and for changing a site that
+//! is online, and the script of the bar over a site of pages.
 //!
 //! They live with the block rather than in [`crate::ui::assets`] because they
 //! are the sandbox's, not the admin chrome's: a build without `block-dev`
@@ -30,7 +30,7 @@
 
 use std::sync::{LazyLock, OnceLock};
 
-use super::{online, Offer};
+use super::{change, online, Offer};
 
 /// The workspace page's script, authored as a TAIL: no IIFE, no
 /// `'use strict'`, exactly like `ui/assets/webmcp.js`. It is only ever served
@@ -87,12 +87,13 @@ const MESSAGES_JS: &str = include_str!("assets/messages.js");
 pub(super) const ONLINE_JS: &str = include_str!("assets/online.js");
 
 /// The script of the page that opens a zip ([`super::open`]): a module, served
-/// as it is. It imports [`online::UNZIP_SCRIPT_PATH`].
+/// as it is. It imports two of [`MODULES`].
 const OPEN_JS: &str = include_str!("assets/open.js");
 
-/// [`ONLINE_JS`] and the modules it imports, by the address of each. The one
-/// that reads a zip is the site block's too.
-const ONLINE_SCRIPTS: [(&str, &str); 4] = [
+/// The scripts of the pages about going online and that take a site which is
+/// online ([`super::change`]), and the modules that they import, by the address
+/// of each. Those that read a zip and take pages are the site block's too.
+const MODULES: [(&str, &str); 7] = [
     (online::SCRIPT_PATH, ONLINE_JS),
     (
         online::ADDRESS_SCRIPT_PATH,
@@ -105,6 +106,15 @@ const ONLINE_SCRIPTS: [(&str, &str); 4] = [
     (
         online::UNZIP_SCRIPT_PATH,
         include_str!("../../ui/assets/unzip.js"),
+    ),
+    (change::SCRIPT_PATH, include_str!("assets/change.js")),
+    (
+        change::REPLACE_SCRIPT_PATH,
+        include_str!("assets/replace.js"),
+    ),
+    (
+        change::INCOMING_SCRIPT_PATH,
+        include_str!("../../ui/assets/incoming.js"),
     ),
 ];
 
@@ -217,11 +227,11 @@ pub fn open_js_hash() -> &'static str {
     HASH.get_or_init(|| crate::ui::assets::short_hash(open_js().as_bytes()))
 }
 
-/// The script of the page about going online at `path`, with its content hash.
-pub fn online_script(path: &str) -> Option<(&'static str, &'static str)> {
-    static HASHES: LazyLock<[String; 4]> = LazyLock::new(|| {
-        ONLINE_SCRIPTS.map(|(_, source)| crate::ui::assets::short_hash(source.as_bytes()))
+/// The one of [`MODULES`] at `path`, with its content hash.
+pub fn module(path: &str) -> Option<(&'static str, &'static str)> {
+    static HASHES: LazyLock<[String; MODULES.len()]> = LazyLock::new(|| {
+        MODULES.map(|(_, source)| crate::ui::assets::short_hash(source.as_bytes()))
     });
-    let at = ONLINE_SCRIPTS.iter().position(|(its, _)| *its == path)?;
-    Some((ONLINE_SCRIPTS[at].1, HASHES[at].as_str()))
+    let at = MODULES.iter().position(|(its, _)| *its == path)?;
+    Some((MODULES[at].1, HASHES[at].as_str()))
 }

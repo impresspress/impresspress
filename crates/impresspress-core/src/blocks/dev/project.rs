@@ -39,11 +39,7 @@ pub async fn handle_went_online(ctx: &dyn Context, input: InputStream) -> Output
         Err(refusal) => return refusal,
     };
     if !is_possible(&now.online) {
-        return no_store_error(
-            ErrorCode::InvalidArgument,
-            "online has to be a publication: an address as a browser names an origin, with https \
-             or on this computer, a version from 1 on, and the time that the site gave it",
-        );
+        return impossible("online");
     }
     match project::went_online(ctx, &now).await {
         Ok(project) if project.started_at == now.started_at => no_store().json(&project),
@@ -56,8 +52,19 @@ pub async fn handle_went_online(ctx: &dyn Context, input: InputStream) -> Output
     }
 }
 
+/// The refusal of `field`, which is no publication that [`is_possible`].
+pub(super) fn impossible(field: &str) -> OutputStream {
+    no_store_error(
+        ErrorCode::InvalidArgument,
+        &format!(
+            "{field} has to be a publication: an address as a browser names an origin, with \
+             https or on this computer, a version from 1 on, and the time that the site gave it"
+        ),
+    )
+}
+
 /// Whether a site that a browser lets hand over to can have said that.
-fn is_possible(online: &Publication) -> bool {
+pub(super) fn is_possible(online: &Publication) -> bool {
     let is_origin = url::Url::parse(&online.address).is_ok_and(|url| {
         let is_reached = url.scheme() == "https"
             || (url.scheme() == "http"

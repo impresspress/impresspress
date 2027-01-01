@@ -17,8 +17,12 @@ use wafer_block::{
 use wafer_core::clients::database as db;
 use wafer_run::{context::Context, ErrorCode, WaferError};
 
+use super::generations::GenerationRow;
 use crate::{
-    blocks::dev::contracts::{Project, Publication, WentOnline},
+    blocks::dev::{
+        blobs,
+        contracts::{Project, Publication, WentOnline},
+    },
     util::{json_map, to_wire_filters, RecordExt},
 };
 
@@ -76,6 +80,7 @@ pub async fn went_online(ctx: &dyn Context, now: &WentOnline) -> Result<Project,
                 "address": now.online.address,
                 "version": now.online.version,
                 "published_at": now.online.published_at,
+                "site_sha256": now.site_sha256,
             })),
         };
         let done = db::batch(ctx, vec![write]).await?;
@@ -95,17 +100,33 @@ pub async fn went_online(ctx: &dyn Context, now: &WentOnline) -> Result<Project,
     ))
 }
 
-/// Another site is here, since the version made at `started_at`. It did not go
-/// online from here yet. One write of the batch that makes that version live.
-pub fn begin_op(started_at: &str) -> BatchWrite {
+/// The fingerprint of the site that was online last ([`WentOnline::site_sha256`]),
+/// and `None` while nothing of this one was.
+pub async fn online_sha256(ctx: &dyn Context) -> Result<Option<String>, WaferError> {
+    let id = serde_json::json!(SINGLETON_ID);
+    let record = db::get_by_field(ctx, TABLE, SINGLETON_COLUMN, id).await?;
+    Ok(record.opt_str_field("site_sha256"))
+}
+
+/// The fingerprint of a site: its paths and contents, and not when or how it
+/// came here. `manifest` is the canonical text of it, as a version keeps it.
+pub fn fingerprint(manifest: &str) -> String {
+    blobs::sha256_hex(manifest.as_bytes())
+}
+
+/// Another site is here, which `first` brought. It is online as `from`, or
+/// did not go online from here yet. One write of the batch that makes that
+/// version live.
+pub fn begin_op(first: &GenerationRow, from: Option<&Publication>) -> BatchWrite {
     BatchWrite::UpdateWhere {
         collection: TABLE.to_string(),
         filters: to_wire_filters(&[is(SINGLETON_COLUMN, serde_json::json!(SINGLETON_ID))]),
         data: json_map(serde_json::json!({
-            "started_at": started_at,
-            "address": null,
-            "version": null,
-            "published_at": null,
+            "started_at": first.created_at,
+            "address": from.map(|it| &it.address),
+            "version": from.map(|it| it.version),
+            "published_at": from.map(|it| &it.published_at),
+            "site_sha256": from.map(|_| fingerprint(&first.site_manifest_json)),
         })),
     }
 }
@@ -236,6 +257,7 @@ mod tests {
                 started_at: read(&inner).await.expect("a row").started_at,
                 online: bakery(1, "2026-12-28T10:00:00Z"),
                 after: None,
+                site_sha256: String::new(),
             };
             let ctx = Meanwhile {
                 inner: inner.clone(),

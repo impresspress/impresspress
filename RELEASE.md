@@ -19,6 +19,34 @@ changes them. Before 1.0, an upgrade may require wiping local data.
 Older entries say "upgrade with `--run-migrations`"; that flag is gone, and
 what it did happens on every native boot.
 
+### "Change this site": a site that is online opens in the browser to be changed
+
+**What changes.** The page of a site that runs with `impresspress site` has the button
+"Change this site". It opens the browser workspace with the pages that are online, in any
+browser, also one that never saw the site. The owner or their assistant changes them there,
+and "Publish the change" brings them back. No connector, no second key and no zip are needed.
+
+- The workspace names the address of the site and replaces nothing before a yes. Where work
+  is in it that is not online, it says so first and offers the download. Whoever has begun
+  to change the same version can go on with that.
+- Only pages that are online go over, no messages and nothing that waits to be published.
+  They go to the first address in `IMPRESSPRESS__SITE__SANDBOX_ADDRESSES`. The site needs
+  https, or to be on the same computer.
+- The workspace knows from then on where the site is online, and as which version. So the
+  site asks for no tick when the change is published.
+- Pages that started from something older now lead to this button. "Replace everything" on
+  `/b/dev/online` is still there for whoever wants that.
+- `dev_status` says in `online` where the site is online, and an assistant reads that it
+  changes only what it is asked for.
+- In the workspace `/b/dev/change` is new, `POST /b/dev/api/site/replace` takes `from`,
+  `PATCH /b/dev/api/project` needs `site_sha256`, which a download names in the header
+  `X-Site-Sha256`, and `impresspress__dev__project` has a column of that name. The migration
+  runs when the workspace is opened the next time.
+- A site larger than a browser workspace (100 files, 10 MB in all, 512 KB in one file) is
+  changed on a computer: "Download the site", then "Open a zip".
+
+**Who has to act.** Nobody. A workspace and a site have to be of the same release for it.
+
 ### "Open a site here": a zip of a site opens in the browser
 
 **What changes.** A browser workspace of pages has a page `/b/dev/open`. It opens the zip of
@@ -51,8 +79,8 @@ the change at …", in every tab and after a restart of the browser. At the site
 "Publish" is enough: it asks for the tick "Replace the whole site" only when that is true.
 
 - When something newer is online than what the workspace started from, the site says so and
-  changes nothing. "Your site did not take the change?" on `/b/dev/online` leads on: that
-  button hands everything over, and the site asks for the tick.
+  changes nothing. "Your site did not take the change?" on `/b/dev/online` leads on: start
+  again from what is online, or hand everything over, and the site asks for the tick.
 - Another address is another site: it is told neither the version nor the first address.
   What is remembered is the last one where something was published.
 - `site_places` says it too, as `online`. No tool sets it.

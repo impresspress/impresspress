@@ -57,12 +57,12 @@ const SAYS = {
     'then. If your site says that it waits for its owner, open the link the program printed, save ' +
     'your key, and go back to that tab.',
   published: (address) => `Your site is online at ${hostOf(address)}.${hereAlone(address)}`,
-  // Nothing here knows whether the pages were changed since, nor whether others
-  // went online from elsewhere.
+  // They went there from here, or came from there. Nothing here knows whether the
+  // pages were changed since, nor whether others went online from elsewhere.
   before: (address, { version, published_at }) =>
-    `From here, your pages last went online on ${dateOf(published_at)}, as version ${version} at ` +
-    `${hostOf(address)}.${hereAlone(address)} What you changed since then is not there until you ` +
-    'publish the change.',
+    `The site here is version ${version} of ${hostOf(address)}, online since ` +
+    `${dateOf(published_at)}.${hereAlone(address)} What you changed here since then is not online ` +
+    'until you publish the change.',
 };
 
 /**
@@ -201,27 +201,28 @@ export function start(window) {
     // Asked first. So the files can only be newer than the version they name.
     const now = await sameProject();
     const start = !isWhole && now.online?.address === address ? now.online : null;
-    const zip = await (await fetched('/b/dev/api/export')).blob();
+    const exported = await fetched('/b/dev/api/export');
+    const zip = await exported.blob();
     // And once more, because another site can have been opened in between.
     await sameProject();
     return {
       base: start?.version ?? null,
       published_at: start?.published_at ?? null,
       files: (await readZip(zip, NO_LIMITS)).files,
-      after: now.online,
+      after: { online: now.online, site_sha256: exported.headers.get('X-Site-Sha256') },
     };
   }
 
   /**
-   * The workspace remembers that its pages are `online`. They were handed over
-   * when it remembered `after`.
+   * The workspace remembers that its pages are `online`. They were the site
+   * `site_sha256`, and handed over when it remembered `after`.
    */
-  async function remember(online, after) {
+  async function remember(online, { online: after, site_sha256 }) {
     const { started_at } = project;
     const answer = await window.fetch(PROJECT, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ started_at, online, after }),
+      body: JSON.stringify({ started_at, online, after, site_sha256 }),
     });
     // They were those of an earlier site, which nothing here follows.
     if (answer.status === 409) return;

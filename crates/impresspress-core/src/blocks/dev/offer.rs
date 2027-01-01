@@ -84,7 +84,8 @@ const PAGES_TOOLS: &[(&str, Option<&str>)] = &[
         "dev_status",
         Some(
             "Read the state of this workspace: what is kept here and its limits, the generation that is \
-             live, any activation in progress. Call this first.",
+             live, any activation in progress, and in `online` whether this is a real site that \
+             is online already, and where. Call this first.",
         ),
     ),
     (
@@ -341,7 +342,8 @@ impl Offer {
             | Route::Messages
             | Route::MessagesScript
             | Route::Online
-            | Route::OnlineScript
+            | Route::Module
+            | Route::Change
             | Route::ApiPlaces
             | Route::ApiProject
             | Route::ApiProjectWentOnline

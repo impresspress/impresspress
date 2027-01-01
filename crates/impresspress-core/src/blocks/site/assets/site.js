@@ -5,6 +5,7 @@
 // request that needs it. It is never in an address that is sent, nor stored.
 
 import { messagesBefore, readLabel, showMessages } from './messages.js';
+import { changeElsewhere } from './outgoing.js';
 import { newPages } from './pages.js';
 import { fingerprint, make } from './secrets.js';
 import {
@@ -91,6 +92,7 @@ export async function start(window) {
     replace,
     leave,
     undo: () => undo(online),
+    change: changeSite,
     drop: () => pages.drop(),
     messages,
     download: () => zip.download(),
@@ -114,6 +116,8 @@ export async function start(window) {
   let wasSignedIn = null;
   // What the site said about what is online, in the state `open`.
   let online = null;
+  // What it says is online now, whatever is shown.
+  let live = null;
   // When the owner came to the messages, by the site's clock.
   let cameToMessages = '';
   // The requests that say which messages were shown, until they were waited for.
@@ -140,8 +144,10 @@ export async function start(window) {
     marks: (sent) => (marking = Promise.all([marking, sent])),
     state: () => state,
     isSending: () => isSending,
+    isSignedIn: () => wasSignedIn === true,
   };
   const pages = newPages(parts);
+  const workspace = changeElsewhere(parts);
   const zip = zips({ ...parts, take: pages.take });
 
   // The link can be opened in a tab that shows this page. That loads nothing.
@@ -156,6 +162,7 @@ export async function start(window) {
   document.addEventListener('visibilitychange', goOn);
   window.addEventListener('focus', goOn);
   if (window.isSecureContext) pages.expect();
+  workspace.listen();
   await open();
 
   /** Show the state `name`. */
@@ -274,6 +281,7 @@ export async function start(window) {
   async function change(send, slow = '') {
     if (isSending) return;
     isSending = true;
+    workspace.forget();
     turn += 1;
     enableButtons(false);
     say('One moment…');
@@ -460,7 +468,9 @@ export async function start(window) {
     if (status === null) return;
     if (status === 401) return enterAgain();
     if (status !== 200) return show('failed');
-    pages.recognise(says.live);
+    if (says.live?.number !== live?.number) workspace.forget();
+    live = says.live;
+    pages.recognise(live);
     // The messages of a zip come right after its pages.
     if (zip.hasMessages() && !pages.hasZip()) return zip.showMessages();
     if (pages.areHere()) return pages.show(says.live);
@@ -470,9 +480,22 @@ export async function start(window) {
     find('[data-do=messages]').textContent = readLabel(says.new_messages);
     if (!says.live) {
       find('[data-look]').remove();
+      find('[data-do=change]').remove();
       find('[data-do=download]').remove();
     }
     if (!says.undo_to) find('[data-do=undo]').remove();
+  }
+
+  /**
+   * Open the browser workspace with what is online. Pages that are shown and
+   * cannot go online are left out for it.
+   */
+  function changeSite() {
+    const { isOpen, says } = workspace.open(live);
+    if (!isOpen || state === 'open') return say(says);
+    const isDropped = pages.drop();
+    news = says;
+    return isDropped;
   }
 
   function signedOut() {

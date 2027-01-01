@@ -74,6 +74,8 @@ pub mod assets;
 #[cfg(feature = "block-dev")]
 pub mod blocks_api;
 #[cfg(feature = "block-dev")]
+pub mod change;
+#[cfg(feature = "block-dev")]
 pub mod contracts;
 #[cfg(feature = "block-dev")]
 pub mod enter;
@@ -186,6 +188,7 @@ pub const WORKSPACE_ROUTES: &[(&str, crate::routing::RouteAccess)] = &[
     (messages::PATH, crate::routing::RouteAccess::Admin),
     (online::PATH, crate::routing::RouteAccess::Admin),
     (open::PATH, crate::routing::RouteAccess::Admin),
+    (change::PATH, crate::routing::RouteAccess::Admin),
     (ROUTE_PREFIX, crate::routing::RouteAccess::Admin),
 ];
 
@@ -232,12 +235,14 @@ pub enum Route {
     MessagesScript,
     /// `GET /b/dev/online` — where the site can go online, and how.
     Online,
-    /// `GET /b/dev/static/online.js`, and the modules it imports.
-    OnlineScript,
+    /// `GET /b/dev/static/online.js` and `change.js`, and the modules they import.
+    Module,
     /// `GET /b/dev/open` — a zip of a site is opened here.
     Open,
     /// `GET /b/dev/static/open.js`
     OpenScript,
+    /// `GET /b/dev/change` — a site that is online is taken here, to change it.
+    Change,
     /// `GET /b/dev/api/status`
     ApiStatus,
     /// `GET /b/dev/api/files`
@@ -361,30 +366,26 @@ pub const ROUTES: &[EndpointRoute<Route>] = &[
     .summary("The messages page's script"),
     EndpointRoute::admin(HttpMethod::Get, online::PATH, Route::Online)
         .summary("Where the site can go online, and how, as a page"),
-    EndpointRoute::admin(HttpMethod::Get, online::SCRIPT_PATH, Route::OnlineScript)
+    EndpointRoute::admin(HttpMethod::Get, online::SCRIPT_PATH, Route::Module)
         .summary("The script of the page about going online"),
-    EndpointRoute::admin(
-        HttpMethod::Get,
-        online::ADDRESS_SCRIPT_PATH,
-        Route::OnlineScript,
-    )
-    .summary("What that page takes as the address of a site"),
-    EndpointRoute::admin(
-        HttpMethod::Get,
-        online::HANDOVER_SCRIPT_PATH,
-        Route::OnlineScript,
-    )
-    .summary("How that page hands the site over"),
-    EndpointRoute::admin(
-        HttpMethod::Get,
-        online::UNZIP_SCRIPT_PATH,
-        Route::OnlineScript,
-    )
-    .summary("How that page reads the site's files"),
+    EndpointRoute::admin(HttpMethod::Get, online::ADDRESS_SCRIPT_PATH, Route::Module)
+        .summary("What that page takes as the address of a site"),
+    EndpointRoute::admin(HttpMethod::Get, online::HANDOVER_SCRIPT_PATH, Route::Module)
+        .summary("How that page hands the site over"),
+    EndpointRoute::admin(HttpMethod::Get, online::UNZIP_SCRIPT_PATH, Route::Module)
+        .summary("How that page reads the site's files"),
     EndpointRoute::admin(HttpMethod::Get, open::PATH, Route::Open)
         .summary("Open a zip of a site here, as a page"),
     EndpointRoute::admin(HttpMethod::Get, open::SCRIPT_PATH, Route::OpenScript)
         .summary("The script of the page that opens a zip"),
+    EndpointRoute::admin(HttpMethod::Get, change::PATH, Route::Change)
+        .summary("Take a site that is online here to change it, as a page"),
+    EndpointRoute::admin(HttpMethod::Get, change::SCRIPT_PATH, Route::Module)
+        .summary("The script of the page that takes a site"),
+    EndpointRoute::admin(HttpMethod::Get, change::REPLACE_SCRIPT_PATH, Route::Module)
+        .summary("How a site takes the place of the one that is here"),
+    EndpointRoute::admin(HttpMethod::Get, change::INCOMING_SCRIPT_PATH, Route::Module)
+        .summary("How a page takes what another tab hands over"),
     EndpointRoute::admin(HttpMethod::Get, "/b/dev/api/status", Route::ApiStatus)
         .summary("Sandbox status")
         .output(response_schema_of::<contracts::StatusResponse>),
@@ -1093,9 +1094,10 @@ impl Block for DevBlock {
             Route::Messages => messages::handle(ctx, &msg).await,
             Route::MessagesScript => page::handle_messages_script(&msg),
             Route::Online => online::handle(ctx, shared, &msg).await,
-            Route::OnlineScript => page::handle_online_script(&msg),
+            Route::Module => page::handle_module(&msg),
             Route::Open => open::handle(ctx, &msg).await,
             Route::OpenScript => page::handle_open_script(&msg),
+            Route::Change => change::handle(ctx, &msg).await,
             Route::ApiStatus => status::handle(ctx, shared).await,
             Route::ApiFilesList => files::handle_list(ctx, shared, &msg).await,
             Route::ApiFilesRead => files::handle_read(ctx, shared, input).await,
@@ -1390,6 +1392,7 @@ mod tests {
                 messages::PATH,
                 online::PATH,
                 open::PATH,
+                change::PATH,
                 ROUTE_PREFIX
             ]
         );

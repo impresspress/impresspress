@@ -2,17 +2,25 @@
 
 ## Before you write
 
-Ask your user what they have to put the site online: a computer that can stay
-on, web hosting, or neither. With neither it stays in this browser for now: say
-so before you begin. Before you promise a place, call `site_places`: it says
-what works where for this site, what is needed, and the steps.
+`dev_status` says in `online` whether the site here is your user's real one, and
+where. Then it is not an example to be replaced: read the files that are here,
+change only what your user asks for, and leave the rest as it is. What you
+change is not online until your user presses "Put it online" and then "Publish
+the change". Say so when you are done.
+
+With nothing in `online`, ask your user what they have to put the site online: a
+computer that can stay on, web hosting, or neither. With neither it stays in this
+browser for now: say so before you begin. Before you promise a place, call
+`site_places`: it says what works where for this site, what is needed, and the
+steps.
 
 Your user puts it online, with "Put it online" in the bar below the site. Never
 ask for the key to their site or for the link that makes it, and leave the tab
 of their site to them.
 
 A zip of a site, such as a download, only your user can open here: with "Open it
-here" in the workspace. It takes the place of the whole site that is here.
+here" in the workspace. It takes the place of the whole site that is here. So
+does a site that is online, with "Change this site" on its own page.
 `site_markdown` is null and `suggested_prompt` empty then: the pages are your
 user's own, and no example to replace.
 

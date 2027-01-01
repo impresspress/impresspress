@@ -82,6 +82,34 @@ export async function handOver(page: Page, site: LiveSite) {
 export const pressPublishTheChange = (page: Page, site: LiveSite) =>
   button(page, `Publish the change at localhost:${site.port}`).click();
 
+/**
+ * Press "Change this site" on the page of the site's owner. That opens the
+ * workspace in a tab, which has to fetch itself first in a browser that never had
+ * it. This returns once it asks about the site at `host`.
+ */
+export async function pressChangeThisSite(owner: Page, host: string) {
+  const opens = owner.waitForEvent('popup');
+  await button(owner, 'Change this site').click();
+  const page = await opens;
+  await asksAbout(page, host);
+  return page;
+}
+
+/** The question whether the site at `host` is to be changed here. */
+export const question = (page: Page, host: string) =>
+  page.getByRole('region', { name: `Change ${host} here?` });
+
+export const asksAbout = (page: Page, host: string) =>
+  expect(question(page, host)).toBeVisible({ timeout: 120_000 });
+
+/** Say yes to the site at `host`, which is changed here from then on. */
+export async function takeTheSite(page: Page, host: string) {
+  // Nothing has the focus in Firefox in a tab behind another.
+  await page.bringToFront();
+  await button(page, `Change ${host} here`).click();
+  await expect(page.getByRole('heading', { name: 'Your site is here.' })).toBeFocused();
+}
+
 /** What the page says of the site that the pages go to. */
 export const says = (page: Page) => page.locator('#online-says');
 

@@ -163,8 +163,9 @@ pub fn judge(site: SiteFacts, went_online: Option<Publication>) -> SitePlaces {
         ]),
         next: match &went_online {
             Some(last) => format!(
-                "The site last went online from here at {} as version {}. What was changed here since is not \
-                 there yet: your user opens {} and presses \"Publish the change\". Their site \
+                "The site here is a real one that is online at {}, and it starts from version {} there. \
+                 Change only what your user asks for. What is changed here is not online yet: your \
+                 user opens {} and presses \"Publish the change\". Their site \
                  opens in a tab, where they type the key if it asks, look at the pages and press \
                  \"Publish\". The key is theirs alone: do not ask for it. Each press is theirs too.",
                 last.address,

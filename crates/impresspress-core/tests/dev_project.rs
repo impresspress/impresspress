@@ -65,7 +65,12 @@ async fn patch_after(
     online: Value,
     after: Value,
 ) -> (u16, Value) {
-    let body = json!({"started_at": started_at, "online": online, "after": after});
+    let body = json!({
+        "started_at": started_at,
+        "online": online,
+        "after": after,
+        "site_sha256": "0".repeat(64),
+    });
     let answer = ctx.dispatch_resolved_json(admin_msg("update", PROJECT), &body);
     let answer = collect_http_response(answer.await).await;
     let said = serde_json::from_slice(&answer.body).unwrap_or(Value::Null);
@@ -99,11 +104,38 @@ async fn a_publication_is_remembered() {
     assert_eq!(own_server["place"], "own_server");
     let next = own_server["next"].as_str().expect("a text");
     for said in [
-        "last went online from here at https://bakery.example as version 2",
+        "a real one that is online at https://bakery.example, and it starts from version 2",
+        "Change only what your user asks for",
         "presses \"Publish the change\"",
         "do not ask for it",
     ] {
         assert!(next.contains(said), "{said}: {next}");
+    }
+}
+
+/// Whoever changes the site, by hand or as an assistant, learns first that it is a
+/// real one, and how a change gets there.
+#[tokio::test]
+async fn the_workspace_says_that_its_site_is_online() {
+    let ctx = workspace().await;
+    let status = || async { output_json(dev_get(&ctx, "/b/dev/api/status").await).await };
+    let page = || async { output_html(dev_get(&ctx, "/b/dev").await).await };
+    assert_eq!(status().await["online"], Value::Null);
+    assert!(page().await.contains("The site is a draft"));
+
+    let began = project(&ctx).await["started_at"].clone();
+    let now = online(BAKERY, 2, MONDAY);
+    patch(&ctx, &began, now.clone()).await;
+    assert_eq!(status().await["online"], now);
+    let page = page().await;
+    assert!(!page.contains("The site is a draft"), "{page}");
+    for said in [
+        "href=\"https://bakery.example\"",
+        "nothing changes until you press",
+        "Publish the change",
+        "tell it what to change.",
+    ] {
+        assert!(page.contains(said), "{said}: {page}");
     }
 }
 

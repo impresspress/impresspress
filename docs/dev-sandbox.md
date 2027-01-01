@@ -149,8 +149,8 @@ own.
 - **It has a page about going online**, `/b/dev/online`: what the site is made of,
   the places that fit it with the best one first, what each needs, and the steps to
   start `impresspress site` on a computer of one's own. An agent reads the same
-  answer with `site_places` (`GET /b/dev/api/places`). Once the site went online
-  from here the page begins with `Publish the change`. Where that was, and as which
+  answer with `site_places` (`GET /b/dev/api/places`). Once the site is online
+  the page begins with `Publish the change`. Where that was, and as which
   version, is a row of the workspace (`impresspress__dev__project`): the page reads it
   with `GET /b/dev/api/project` and writes it with `PATCH`, and no tool does. The page leads to the packages
   of the latest release and to the instructions on `https://impresspress.org`.
@@ -166,6 +166,15 @@ own.
   and its `started_at` is when that generation was made. What the seed said of its example
   (`suggested_prompt`, `site_markdown`, `template`) is left out while another site is here.
   No tool does any of this.
+- **It takes a site that is online, to change it**, at `/b/dev/change`. `Change this site` on
+  the page of a site that runs with `impresspress site` opens it, and hands over the pages that
+  are online with their version, by messages between the two tabs (`ui/assets/incoming.js` has
+  them). The page takes them from the tab that opened it and from no other. It names that
+  address, says whether work here would be lost, and replaces nothing before a yes. Then it
+  does what the page for a zip does, with the address and the version as `from`: they are
+  written in the same batch as the generation. `site_sha256` in `impresspress__dev__project` is
+  the fingerprint of what went online last, and tells a change that is not online from one that
+  is. `dev_status` names the address as `online`.
 - **It holds the site to the policy for a site of pages.** So far the sandbox
   is the one place that applies it. Every answer of the site carries it as a
   second `Content-Security-Policy` beside the general one, and a browser

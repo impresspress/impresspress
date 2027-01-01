@@ -64,6 +64,11 @@ pub struct StatusResponse {
     /// carried no sandbox block and while another site is here. What an agent
     /// reads to know which guide `dev_read_reference.site_markdown` will be.
     pub template: Option<String>,
+    /// Where the site is online, when it is the real one of your user: then
+    /// change only what they ask for. They put each change online themselves, on
+    /// the page `/b/dev/online` with "Publish the change". Null while nothing of it
+    /// is online.
+    pub online: Option<Publication>,
 }
 
 /// How much a sandbox keeps. A write that goes past one of these is refused.
@@ -752,8 +757,10 @@ pub struct ExportForm {
 pub struct SitePlaces {
     /// What was counted about the site as it is now.
     pub site: SiteFacts,
-    /// Where your user last put it online from here. Null when they did not yet,
-    /// or took a download to a web host, which nobody here knows of.
+    /// Where the site is online: your user put it there from here, or brought it
+    /// here from there to change it. What is changed here is not there until
+    /// your user publishes the change. Null when neither was so, or when they took
+    /// a download to a web host, which nobody here knows of.
     pub online: Option<Publication>,
     /// Every place there is, the one that fits this site best first.
     pub places: Vec<PlaceFit>,
@@ -766,7 +773,8 @@ pub struct SitePlaces {
 pub struct Project {
     /// When the site was begun. A workspace that starts anew has another one.
     pub started_at: String,
-    /// The last time it went online, or null.
+    /// What is online of it: the last version that went there from here, or the
+    /// one that came from there. Null when neither did.
     pub online: Option<Publication>,
 }
 
@@ -780,6 +788,9 @@ pub struct WentOnline {
     pub online: Publication,
     /// What [`Project::online`] was when they were handed over.
     pub after: Option<Publication>,
+    /// The fingerprint of the site that was handed over, as the download of it
+    /// named it (`X-Site-Sha256`).
+    pub site_sha256: String,
 }
 
 /// A version of a site that runs on its owner's computer.
@@ -798,11 +809,14 @@ pub struct Publication {
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReplaceSiteRequest {
-    /// Which site may be replaced: the fingerprint that the page `/b/dev/open`
-    /// had of it when your user said yes.
+    /// Which site may be replaced: the fingerprint that the page had of it when
+    /// your user said yes.
     pub expected_site_sha256: String,
     /// Every file of the site that takes its place.
     pub files: Vec<NewSiteFile>,
+    /// Where that site is online, when it was handed over from there. Null for
+    /// any other.
+    pub from: Option<Publication>,
 }
 
 /// One file of a site that takes the place of the one that is here.
