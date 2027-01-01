@@ -9488,6 +9488,34 @@
             "description": "What this sandbox offers: `everything` (files of any kind, backend\nblocks, the shop), or `pages` (a site's pages, styles, pictures, fonts\nand documents, with nothing behind them to write).",
             "type": "string"
           },
+          "online": {
+            "additionalProperties": false,
+            "description": "Where the site is online, when it is the real one of your user: then\nchange only what they ask for. They put each change online themselves, on\nthe page `/b/dev/online` with \"Publish the change\". Null while nothing of it\nis online.",
+            "properties": {
+              "address": {
+                "description": "The address of that site.",
+                "type": "string"
+              },
+              "published_at": {
+                "description": "When that was, as the site says it.",
+                "type": "string"
+              },
+              "version": {
+                "description": "The number that the site gave the version.",
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "address",
+              "version",
+              "published_at"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
           "runtime_generation": {
             "description": "Bumped on every runtime rebuild; the page refreshes tool registrations\nwhen it changes.",
             "format": "uint64",
@@ -9576,7 +9604,8 @@
           "storage",
           "wafer_guest_version",
           "seed_error",
-          "template"
+          "template",
+          "online"
         ],
         "type": "object"
       }

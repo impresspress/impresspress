@@ -83,6 +83,8 @@ async fn build(ctx: &dyn Context, shared: &DevShared) -> Result<StatusResponse, 
             Some((row, _manifest)) if row.brought_by.is_some() => None,
             _ => seed_info::template(ctx).await?,
         },
+        // Another one.
+        online: repo::project::read(ctx).await?.online,
     })
 }
 

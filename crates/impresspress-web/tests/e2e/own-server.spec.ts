@@ -19,17 +19,21 @@ import {
 import {
   ARRIVED,
   addressOfSite,
+  asksAbout,
   changeThisSite,
   chooseZip,
   goToPutOnline,
   handOver,
   isOnline,
   openPutOnline,
+  pressChangeThisSite,
   pressPublishTheChange,
   pressPutOnline,
+  question,
   replaceTheSite,
   run,
   says,
+  takeTheSite,
 } from './fixtures/pages-workspace';
 
 /**
@@ -124,7 +128,9 @@ test('from the example to a server of its own, and on to a second one', async ({
     await rewrite(page, 'Sunday: closed', 'Sunday: 9:00 to 12:00');
     await goToPutOnline(page);
     await expect(page.getByRole('heading', { name: 'Your site is online' })).toBeVisible();
-    await expect(says(page)).toHaveText(new RegExp(`, as version 1 at localhost:${site.port}\\.`));
+    await expect(says(page)).toHaveText(
+      new RegExp(`^The site here is version 1 of localhost:${site.port}, online since `),
+    );
     await pressPublishTheChange(page, site);
     await expect(heading(tab)).toHaveText('New pages for your site');
     await expect(tab.getByText('Changed (1)')).toBeVisible();
@@ -251,6 +257,145 @@ test('what goes online while the browser workspace is at another page is known t
   await publishesChange(page, tab, site, [HOURS, 'Sunday: closed'], 2);
   const visitor = await (await browser.newContext()).newPage();
   await reads(visitor, site, 'Sunday: closed');
+});
+
+/**
+ * Press "Publish the change" in `page`. The pages arrive in `tab`, the one of the
+ * site that opened `page`, or in a new one where the browser does not find it.
+ */
+async function publishesBack(page: Page, tab: Page, site: LiveSite) {
+  const before = page.context().pages();
+  await goToPutOnline(page);
+  await pressPublishTheChange(page, site);
+  await expect(says(page)).toHaveText(ARRIVED);
+  const opened = page.context().pages().filter((it) => !before.includes(it));
+  const there = opened.length > 0 ? opened[0] : tab;
+  await expect(there.getByText('Changed (1)')).toBeVisible();
+  await expect(there.getByLabel('Replace the whole site')).toHaveCount(0);
+  return there;
+}
+
+test('a site is changed from a browser that never saw it, and what is outdated leads there', async ({
+  page,
+  site,
+  browser,
+  baseURL,
+}) => {
+  test.setTimeout(400_000);
+  const visitor = await (await browser.newContext()).newPage();
+  const { key } = await siteFor(await page.context().newPage(), site, baseURL!);
+  const host = `localhost:${site.port}`;
+  await openPutOnline(page);
+  const tab = await handOver(page, site);
+  await publish(tab, 1);
+  await expect(says(page)).toHaveText(isOnline(site));
+  await publishesChange(page, tab, site, [HOURS, 'Sunday: closed'], 2);
+  await write(visitor, site, 'A cake for twelve, please.');
+
+  await test.step('from another browser, which is empty', async () => {
+    const owner = await (await browser.newContext({ baseURL })).newPage();
+    await owner.goto(`${site.address}/b/site`);
+    await signIn(owner, key);
+    // A host of the workspace answers with its start page where it has no file, and
+    // the plain one of this test does not.
+    await owner
+      .context()
+      .route(
+        '**/b/dev/enter?to=change',
+        async (route) => route.fulfill({ response: await route.fetch({ url: `${baseURL}/` }) }),
+        { times: 1 },
+      );
+    const there = await pressChangeThisSite(owner, host);
+    const asked = question(there, host);
+    await expect(asked).toContainText('version 2, 7 files');
+    await expect(asked).toContainText('Is this the address of your own site?');
+    // The example is nobody's work.
+    await expect(asked.getByText('There is work in this browser')).toBeHidden();
+    await takeTheSite(there, host);
+    await there.getByRole('link', { name: 'Change it', exact: true }).click();
+    await there.waitForURL((url) => url.pathname === '/b/dev', {
+      timeout: 60_000,
+    });
+
+    // What an assistant learns: it is a real site, where it is, and no message.
+    await expect(there.locator('#dev-console-run')).toBeEnabled({
+      timeout: 60_000,
+    });
+    const { online } = await run(there, 'dev_status', {});
+    expect(online).toMatchObject({ address: site.address, version: 2 });
+    expect((await run(there, 'site_read_messages', {})).messages).toEqual([]);
+    await rewrite(there, 'Sunday: closed', 'Sunday: 9:00 to 12:00');
+    await reads(visitor, site, 'Sunday: closed');
+
+    await publish(await publishesBack(there, owner, site), 3);
+    await expect(says(there)).toHaveText(isOnline(site));
+    await reads(visitor, site, 'Sunday: 9:00 to 12:00');
+    await there.context().close();
+  });
+
+  await test.step('back in the first browser', async () => {
+    await changeThisSite(page);
+    await rewrite(page, 'Sunday: closed', 'Sunday: open');
+    await goToPutOnline(page);
+    await pressPublishTheChange(page, site);
+    await expect(heading(tab)).toHaveText('These pages cannot go online');
+
+    const again = await pressChangeThisSite(tab, host);
+    const asked = question(again, host);
+    await expect(asked).toContainText('version 3, 7 files');
+    await expect(asked.getByText('There is work in this browser')).toBeVisible();
+    await expect(asked.getByRole('link', { name: 'Download what is here' })).toBeVisible();
+    await expect(heading(tab)).toHaveText('Your site');
+    await takeTheSite(again, host);
+    await page.close();
+    await changeThisSite(again);
+    await rewrite(again, 'Sunday: 9:00 to 12:00', 'Sunday: open');
+    await publish(await publishesBack(again, tab, site), 4);
+    await reads(visitor, site, 'Sunday: open');
+  });
+});
+
+test('another page can offer its pages, and nothing is taken without a yes', async ({
+  page,
+  context,
+  baseURL,
+}) => {
+  test.setTimeout(300_000);
+  const host = 'bakery.example.net';
+  const body = `<!DOCTYPE html><title>Your bakery</title><button>Change this site</button><script>
+    addEventListener('message', ({ source, origin, data }) => {
+      if (data.type !== 'impresspress-site:ready') return;
+      const bytes = new TextEncoder().encode('<h1>Not yours</h1>').buffer;
+      source.postMessage({
+        type: 'impresspress-site:files', protocol: 1, round: data.round, base: 7,
+        published_at: '2027-01-01T00:00:00Z', address: 'https://your-own.example',
+        files: [{ path: 'index.html', bytes }],
+      }, origin);
+    });
+    document.querySelector('button').onclick = () => open('${baseURL}/b/dev/enter?to=change');
+  </script>`;
+  await context.route(`https://${host}/**`, (route) =>
+    route.fulfill({ contentType: 'text/html', body }),
+  );
+  await bootServiceWorker(page);
+  await changeThisSite(page);
+  await rewrite(page, HOURS, 'Sunday: closed');
+
+  const other = await context.newPage();
+  await other.goto(`https://${host}/`);
+  const there = await pressChangeThisSite(other, host);
+  await expect(question(there, host)).toContainText('There is work in this browser');
+  await expect(there.getByText('your-own.example')).toHaveCount(0);
+  await there.reload();
+  await asksAbout(there, host);
+  await there.getByRole('link', { name: 'Leave everything as it is' }).click();
+  await expect(there.getByText('Sunday: closed')).toBeVisible();
+
+  await changeThisSite(page);
+  await expect(page.getByText('dev_status').first()).toBeVisible();
+  expect((await run(page, 'dev_status', {})).online).toBeNull();
+  const { content } = await run(page, 'dev_read_file', { path: 'site/index.html' });
+  expect(content).toContain('Sunday: closed');
 });
 
 /**

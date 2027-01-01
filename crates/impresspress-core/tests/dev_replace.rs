@@ -24,6 +24,7 @@ const FILES: &str = "/b/dev/api/site/files/";
 const REPLACE: &str = "/b/dev/api/site/replace";
 const PROJECT: &str = "/b/dev/api/project";
 const PAGE: &str = "/b/dev/open";
+const CHANGE: &str = "/b/dev/change";
 
 const BAKERY: &str = "https://bakery.example";
 const MONDAY: &str = "2026-12-28T10:00:00+00:00";
@@ -102,7 +103,17 @@ fn listed(site: Site<'_>) -> Value {
 }
 
 async fn replace(ctx: &TestContext, expected: &str, files: Value) -> (u16, Value) {
-    let body = json!({"expected_site_sha256": expected, "files": files});
+    replace_from(ctx, expected, files, Value::Null).await
+}
+
+/// The same with a site that is online as `from`.
+async fn replace_from(
+    ctx: &TestContext,
+    expected: &str,
+    files: Value,
+    from: Value,
+) -> (u16, Value) {
+    let body = json!({"expected_site_sha256": expected, "files": files, "from": from});
     answer(dev_post(ctx, REPLACE, body).await).await
 }
 
@@ -118,11 +129,16 @@ async fn project(ctx: &TestContext) -> Value {
     output_json(dev_get(ctx, PROJECT).await).await
 }
 
+fn online(address: &str, version: i64) -> Value {
+    json!({"address": address, "version": version, "published_at": MONDAY})
+}
+
 /// Tell the workspace that its site is online at `address`.
 async fn went_online(ctx: &TestContext, address: &str, version: i64) -> Value {
     let started_at = project(ctx).await["started_at"].clone();
-    let online = json!({"address": address, "version": version, "published_at": MONDAY});
-    let body = json!({"started_at": started_at, "online": online});
+    let online = online(address, version);
+    let site_sha256 = here(ctx).await;
+    let body = json!({"started_at": started_at, "online": online, "site_sha256": site_sha256});
     let said = ctx.dispatch_resolved_json(admin_msg("update", PROJECT), &body);
     let (status, said) = answer(said.await).await;
     assert_eq!(status, 200, "{said}");
@@ -546,6 +562,7 @@ async fn another_site_does_not_inherit_address_or_version() {
     let late = json!({
         "started_at": bread["started_at"],
         "online": {"address": BAKERY, "version": 4, "published_at": "2027-01-01T10:00:00+00:00"},
+        "site_sha256": sha_of("x"),
     });
     let late = ctx.dispatch_resolved_json(admin_msg("update", PROJECT), &late);
     assert_eq!(answer(late.await).await.0, 409);
@@ -779,12 +796,173 @@ async fn a_replacement_that_is_cut_off_is_finished_without_the_address() {
 }
 
 // ---------------------------------------------------------------------------
+// A site that is online, to change it here
+// ---------------------------------------------------------------------------
+
+/// What the page that changes a site says of `name`, with `true` and `false`
+/// for what a script reads as such.
+async fn on_the_page_that_changes(ctx: &TestContext, name: &str) -> String {
+    let html = output_html(dev_get(ctx, CHANGE).await).await;
+    html.split_once(&format!("{name}=\""))
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .map(|(value, _)| value.replace("&quot;", "\""))
+        .unwrap_or_else(|| panic!("{name}: {html}"))
+}
+
+/// Whether the page warns that work is lost which is not online.
+async fn warns(ctx: &TestContext) -> bool {
+    on_the_page_that_changes(ctx, "data-unpublished").await == "true"
+}
+
+/// Bring `site`, which is online at [`BAKERY`], here to change it.
+async fn change(ctx: &TestContext, site: Site<'_>, version: i64) -> Value {
+    put_all(ctx, site).await;
+    let here = on_the_page_that_changes(ctx, "data-here").await;
+    let from = online(BAKERY, version);
+    let (status, project) = replace_from(ctx, &here, listed(site), from).await;
+    assert_eq!(status, 200, "{project}");
+    project
+}
+
+/// So the next publish is a change of what is online, and not a second site.
+#[tokio::test]
+async fn a_site_that_is_online_brings_its_address_and_version() {
+    let ctx = workspace().await;
+    went_online(&ctx, "https://bread.example", 9).await;
+    let shoes = change(&ctx, SHOES, 4).await;
+    assert_holds(&ctx, SHOES).await;
+    assert_eq!(shoes["online"], online(BAKERY, 4));
+    assert_eq!(project(&ctx).await, shoes);
+
+    // Asked again after an answer that did not arrive, it is the same.
+    let again = change(&ctx, SHOES, 4).await;
+    assert_eq!(again["online"], online(BAKERY, 4));
+}
+
+#[tokio::test]
+async fn an_address_that_no_site_has_replaces_nothing() {
+    let ctx = workspace().await;
+    went_online(&ctx, BAKERY, 3).await;
+    put_all(&ctx, SHOES).await;
+    let here = here(&ctx).await;
+    let before = all_of(&ctx).await;
+    for from in [
+        online("http://bakery.example", 1),
+        online("https://bakery.example/", 1),
+        online("javascript:alert(1)", 1),
+        online(BAKERY, 0),
+        json!({"address": BAKERY, "version": 1, "published_at": "yesterday"}),
+    ] {
+        let (status, _) = replace_from(&ctx, &here, listed(SHOES), from.clone()).await;
+        assert_eq!(status, 400, "{from}");
+        assert_eq!(all_of(&ctx).await, before, "{from}");
+    }
+}
+
+/// Site, address and version are of one piece.
+#[tokio::test]
+async fn a_site_that_does_not_come_leaves_address_and_version() {
+    let ctx = workspace().await;
+    let published = went_online(&ctx, BAKERY, 3).await;
+    put_all(&ctx, SHOES).await;
+    let asked = here(&ctx).await;
+    let other = online("https://shoes.example", 1);
+    ctx.fail_next_storage_put_to("impresspress/dev", "", "workspace.json", "disk is full");
+    let failed = replace_from(&ctx, &asked, listed(SHOES), other.clone()).await;
+    assert_eq!(failed.0, 507);
+    assert_holds(&ctx, BREAD).await;
+    assert_eq!(project(&ctx).await, published);
+
+    write(&ctx, "new.html", "new", None).await;
+    let before = all_of(&ctx).await;
+    let changed = replace_from(&ctx, &asked, listed(SHOES), other).await;
+    assert_eq!(changed.0, 409);
+    assert_eq!(all_of(&ctx).await, before);
+}
+
+/// Whoever is asked about another site hears of work that would be lost, and
+/// only when there is some.
+#[tokio::test]
+async fn work_that_is_not_online_is_known() {
+    let ctx = offering(Offer::Pages).await;
+    assert!(!warns(&ctx).await, "there is nothing");
+    write(&ctx, "index.html", "<h1>Bread</h1>", None).await;
+    assert!(warns(&ctx).await, "it was never online");
+
+    went_online(&ctx, BAKERY, 1).await;
+    assert!(!warns(&ctx).await, "it is online");
+    write(&ctx, "index.html", "changed", Some("<h1>Bread</h1>")).await;
+    assert!(warns(&ctx).await, "the change is not");
+    write(&ctx, "index.html", "<h1>Bread</h1>", Some("changed")).await;
+    assert!(!warns(&ctx).await, "the change is taken back");
+
+    change(&ctx, SHOES, 4).await;
+    assert!(!warns(&ctx).await, "it came from where it is online");
+    write(&ctx, "new.html", "new", None).await;
+    assert!(warns(&ctx).await);
+    open(&ctx, BREAD).await;
+    assert!(warns(&ctx).await, "nothing says that a zip is online");
+}
+
+/// What was handed over is online, and not what was written since.
+#[tokio::test]
+async fn a_change_after_the_hand_over_is_not_online() {
+    let ctx = workspace().await;
+    let export = collect_http_response(dev_get(&ctx, "/b/dev/api/export").await).await;
+    let handed = export
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("x-site-sha256"))
+        .map(|(_, value)| value.clone())
+        .expect("the site that the zip has");
+    assert_eq!(handed, here(&ctx).await);
+    write(&ctx, "new.html", "new", None).await;
+    let body = json!({
+        "started_at": project(&ctx).await["started_at"],
+        "online": online(BAKERY, 1),
+        "site_sha256": handed,
+    });
+    let said = ctx.dispatch_resolved_json(admin_msg("update", PROJECT), &body);
+    assert_eq!(answer(said.await).await.0, 200);
+    assert!(warns(&ctx).await);
+}
+
+/// The page knows what is here, and where that is online.
+#[tokio::test]
+async fn the_page_that_changes_a_site_has_what_its_script_needs() {
+    let ctx = workspace().await;
+    assert_eq!(
+        on_the_page_that_changes(&ctx, "data-published").await,
+        "null"
+    );
+    went_online(&ctx, BAKERY, 1).await;
+    let known: Value =
+        serde_json::from_str(&on_the_page_that_changes(&ctx, "data-published").await)
+            .expect("JSON");
+    assert_eq!(known, online(BAKERY, 1));
+    assert_eq!(
+        on_the_page_that_changes(&ctx, "data-here").await,
+        here(&ctx).await
+    );
+    let files: Value =
+        serde_json::from_str(&on_the_page_that_changes(&ctx, "data-files").await).expect("JSON");
+    let wanted: Value = BREAD
+        .iter()
+        .map(|(path, content)| (path.to_string(), json!(sha_of(content))))
+        .collect::<serde_json::Map<_, _>>()
+        .into();
+    assert_eq!(files, wanted);
+}
+
+// ---------------------------------------------------------------------------
 // Who can do it
 // ---------------------------------------------------------------------------
 
-fn addresses() -> [(&'static str, String); 4] {
+fn addresses() -> [(&'static str, String); 6] {
     [
         ("retrieve", PAGE.into()),
+        ("retrieve", CHANGE.into()),
+        ("retrieve", "/b/dev/static/change.js".into()),
         ("retrieve", "/b/dev/static/open.js".into()),
         ("create", format!("{FILES}{}", sha_of("x"))),
         ("create", REPLACE.into()),
@@ -815,7 +993,11 @@ async fn nobody_else_opens_a_site_here() {
 /// Only a person replaces the whole site, with a press on that page.
 #[tokio::test]
 async fn it_is_no_tool() {
-    let is_here = |path: &str| path.starts_with("/b/dev/api/site") || path.starts_with(PAGE);
+    let is_here = |path: &str| {
+        [PAGE, CHANGE, "/b/dev/api/site"]
+            .iter()
+            .any(|it| path.starts_with(it))
+    };
     assert!(!SELECTIONS.iter().any(|(_, _, path, ..)| is_here(path)));
     for offer in Offer::ALL {
         let ctx = offering(offer).await;

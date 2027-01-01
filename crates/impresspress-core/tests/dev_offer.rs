@@ -825,7 +825,7 @@ async fn everything_serves_and_keeps_what_it_did() {
 /// are one set, whatever it offers.
 #[tokio::test]
 async fn a_sandbox_declares_the_endpoints_that_answer_and_no_other() {
-    for (offer, not_served) in [(Offer::Everything, 17), (Offer::Pages, 5)] {
+    for (offer, not_served) in [(Offer::Everything, 21), (Offer::Pages, 5)] {
         let ctx = sandbox(offer).await;
         let declared: Vec<(&str, String)> = ctx
             .registered_blocks()
@@ -1076,6 +1076,7 @@ async fn nothing_a_person_reads_says_sandbox_or_dev() {
     for path in [
         "/b/dev/online",
         "/b/dev/open",
+        "/b/dev/change",
         "/b/dev/messages",
         "/b/dev/enter",
     ] {
@@ -1125,8 +1126,15 @@ async fn nothing_a_person_reads_says_sandbox_or_dev() {
         assert!(!named.is_match(&text), "{what}: {text}");
     }
 
-    let online = ["online.js", "address.js", "handover.js"].map(|script| {
-        let (source, _) = assets::online_script(&format!("/b/dev/static/{script}")).expect(script);
+    let online = [
+        "online.js",
+        "address.js",
+        "handover.js",
+        "change.js",
+        "replace.js",
+    ]
+    .map(|script| {
+        let (source, _) = assets::module(&format!("/b/dev/static/{script}")).expect(script);
         source
     });
     for script in online
@@ -1737,6 +1745,10 @@ async fn the_whole_program_offers_no_places() {
         "/b/dev/static/unzip.js",
         "/b/dev/open",
         "/b/dev/static/open.js",
+        "/b/dev/change",
+        "/b/dev/static/change.js",
+        "/b/dev/static/replace.js",
+        "/b/dev/static/incoming.js",
         "/b/dev/api/places",
         "/b/dev/api/project",
     ] {
@@ -1789,12 +1801,13 @@ async fn the_page_is_isolated_only_where_blocks_compile() {
     }
 }
 
-/// The page that hands a site over stays connected to the tab it opens, and so
-/// does the one that a visitor without a session is led through.
+/// The page that hands a site over stays connected to the tab it opens, and the
+/// one that takes a site to the tab that opened it. So does the one that a visitor
+/// without a session is led through.
 #[tokio::test]
 async fn the_page_that_opens_a_site_keeps_its_tab() {
     let ctx = sandbox(Offer::Pages).await;
-    for path in ["/b/dev/online", "/b/dev/enter"] {
+    for path in ["/b/dev/online", "/b/dev/change", "/b/dev/enter"] {
         let page = get(&ctx, path).await;
         assert_eq!(page.status, 200, "{path}");
         for name in ["Cross-Origin-Opener-Policy", "Cross-Origin-Embedder-Policy"] {
@@ -1805,9 +1818,11 @@ async fn the_page_that_opens_a_site_keeps_its_tab() {
 
 /// A module whose import is a 404 does not run at all.
 #[tokio::test]
-async fn every_module_of_the_page_about_going_online_is_served() {
+async fn every_module_of_the_pages_is_served() {
     let ctx = sandbox(Offer::Pages).await;
-    let mut to_look_at = vec!["online.js".to_string()];
+    let mut to_look_at = ["online.js", "open.js", "change.js"]
+        .map(String::from)
+        .to_vec();
     let mut served = Vec::new();
     let imports = regex::Regex::new(r"(?m)^import .* from '\./(.*)';$").expect("a pattern");
     while let Some(name) = to_look_at.pop() {
@@ -1832,7 +1847,16 @@ async fn every_module_of_the_page_about_going_online_is_served() {
     served.sort();
     assert_eq!(
         served,
-        ["address.js", "handover.js", "online.js", "unzip.js"]
+        [
+            "address.js",
+            "change.js",
+            "handover.js",
+            "incoming.js",
+            "online.js",
+            "open.js",
+            "replace.js",
+            "unzip.js"
+        ]
     );
 }
 

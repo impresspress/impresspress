@@ -5,10 +5,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const assets = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
-// The one that opens a zip is not of this page alone.
+// Those that open a zip and take pages are not of this page alone.
 const shared = path.join(assets, '../../../ui/assets');
 const read = (name) =>
-  fs.readFileSync(path.join(name === 'unzip.js' ? shared : assets, name), 'utf8');
+  fs.readFileSync(path.join(['unzip.js', 'incoming.js'].includes(name) ? shared : assets, name), 'utf8');
 const asModule = (source) =>
   `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`;
 

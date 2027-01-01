@@ -266,12 +266,19 @@ async fn to_names_one_of_the_places_and_nothing_else() {
         "/b/auth/login?redirect=/b/dev/open",
     );
 
+    let change = (
+        "Opening your site to change it",
+        "/b/dev/change",
+        "/b/auth/login?redirect=/b/dev/change",
+    );
+
     let pages = sandbox_offering(Offer::Pages).await;
     for (to, (heading, place, sign_in)) in [
         (Some("messages"), messages),
         (Some("online"), online),
         (Some("download"), download),
         (Some("open"), open),
+        (Some("change"), change),
         (None, WORKSPACE),
         (Some(""), WORKSPACE),
         (Some("//evil.example"), WORKSPACE),
@@ -295,7 +302,7 @@ async fn to_names_one_of_the_places_and_nothing_else() {
     // A sandbox that offers everything has none of them.
     let everything = sandbox().await;
     let plain = entry(&everything, None).await;
-    for to in ["messages", "online", "download", "open"] {
+    for to in ["messages", "online", "download", "open", "change"] {
         assert_eq!(entry(&everything, Some(to)).await, plain, "{to}");
     }
 }
@@ -346,6 +353,11 @@ async fn a_reload_without_a_session_comes_back_to_the_same_page() {
             "/b/dev/open",
             "/b/dev/enter?to=open",
             "/b/auth/login?redirect=%2Fb%2Fdev%2Fopen",
+        ),
+        (
+            "/b/dev/change",
+            "/b/dev/enter?to=change",
+            "/b/auth/login?redirect=%2Fb%2Fdev%2Fchange",
         ),
     ] {
         for (ctx, target) in [(&pages, entry_page), (&everything, login_page)] {

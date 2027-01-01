@@ -12,8 +12,8 @@
 //! hands the site over, with `assets/handover.js`, once somebody presses the
 //! button. Nothing else can, and no tool takes the address of a site.
 //!
-//! Once the site is online from here ([`super::project`]), the page begins with
-//! that: the next press publishes what was changed since.
+//! Once the site is online from here, or came from there ([`super::project`]), the
+//! page begins with that: the next press publishes what was changed since.
 
 use maud::{html, Markup};
 use wafer_core::clients::config;
@@ -419,10 +419,14 @@ fn hand_over(project: &Project) -> Markup {
             details #online-refused hidden {
                 summary { "Your site did not take the change?" }
                 p {
-                    "Then something newer is online there than what you started from. Look at it \
-                     first, and put what you want to keep of it into your pages too. After that, \
-                     press this button and tick at your site that everything is replaced. \"Undo\" \
-                     there brings it back."
+                    "Then something newer is online there than what you started from. Press \
+                     \"Change this site\" at your site: what is online now comes here, and you \
+                     make your change again. Before it replaces your pages here you are asked, \
+                     and can download them."
+                }
+                p {
+                    "Or put your pages in the place of everything that is online. \"Undo\" at \
+                     your site brings that back."
                 }
                 p {
                     (Action::secondary("Replace everything", ActionTarget::Delegated("online-whole"))

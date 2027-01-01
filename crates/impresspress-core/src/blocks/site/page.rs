@@ -3,11 +3,13 @@
 //! for the key is on the page only where the key can be typed.
 
 use maud::{html, Markup};
+use serde_json::json;
 use wafer_run::{context::Context, Message, OutputStream, WaferError};
 
 use super::config::{self, CODE_FINGERPRINT_KEY};
 use crate::{
     http::{conditional, ResponseBuilder},
+    pages_site::Limits,
     ui::templates,
     util::sha256_hex,
 };
@@ -44,8 +46,13 @@ const ASSETS: &[(&str, &str, &str)] = &[
     ("messages.js", JS, include_str!("assets/messages.js")),
     ("secrets.js", JS, include_str!("assets/secrets.js")),
     ("pages.js", JS, include_str!("assets/pages.js")),
+    ("outgoing.js", JS, include_str!("assets/outgoing.js")),
     ("words.js", JS, include_str!("assets/words.js")),
-    ("incoming.js", JS, include_str!("assets/incoming.js")),
+    (
+        "incoming.js",
+        JS,
+        include_str!("../../ui/assets/incoming.js"),
+    ),
     ("changes.js", JS, include_str!("assets/changes.js")),
     ("markup.js", JS, include_str!("assets/markup.js")),
     ("preview.js", JS, include_str!("assets/preview.js")),
@@ -91,10 +98,12 @@ pub(super) async fn page(ctx: &dyn Context) -> Result<OutputStream, WaferError> 
 }
 
 /// `sandboxes` are the addresses that the script takes pages from. The one that
-/// is built in needs no address when it is named.
+/// is built in needs no address when it is named. The first is where the site is
+/// changed, and has room for so much.
 fn document(sandboxes: &str) -> Markup {
+    let room = json!(Limits::STANDARD).to_string();
     let states = html! {
-        template #sandboxes data-addresses=(sandboxes) data-built-in=(config::SANDBOX) {}
+        template #sandboxes data-addresses=(sandboxes) data-built-in=(config::SANDBOX) data-room=(room) {}
         (state("insecure", "This page needs a protected connection", html! {
             p {
                 "The key must not travel over an unprotected connection. Open this page \
@@ -177,6 +186,7 @@ fn document(sandboxes: &str) -> Markup {
             (new_pages())
             p data-live {}
             p data-look { a href="/" { "Look at your site" } }
+            button type="button" data-do="change" { "Change this site" }
             button .quiet type="button" data-do="undo" { "Undo" }
             button .quiet type="button" data-do="messages" { "Read your messages" }
             button .quiet type="button" data-do="download" { "Download the site" }
@@ -221,6 +231,7 @@ fn document(sandboxes: &str) -> Markup {
             p data-why {}
             (list_of_files("refused", "What to put right"))
             p data-next {}
+            button type="button" data-do="change" { "Change this site" }
             button type="button" data-do="drop" { "Go to my site" }
         }))
         (state("download", "Download your site", html! {

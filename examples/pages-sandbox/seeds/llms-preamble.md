@@ -25,6 +25,10 @@ does not move there. Tell your user, and ask whether they want one all the same,
 before you open https://build-bootstrap.impresspress.org, where they are made.
 It has its own /llms.txt.
 
+- Does your user have a site already that runs with `impresspress site`, and want
+  to change it? On its page `/b/site` they press "Change this site". It comes
+  into their browser, and `dev_status` says in `online` where it is online. Then
+  change only what they ask for.
 - Before you promise a place, call `site_places`: it says what works where for
   this site, what is needed, and the steps.
 - Putting it online is up to your user. They type the address of their site,
@@ -44,7 +48,8 @@ user the address impresspress.org/build, and report no change you have not made.
 ## How to start
 
 1. Open `/` and wait for the example site. The first visit takes a few seconds,
-   and the page loads again by itself.
+   and the page loads again by itself. After "Change this site" it is your
+   user's own site, not the example.
 2. Open `/b/dev/enter`. It signs you in, with no password to type, and leads to
    the workspace, `/b/dev`.
 3. Use the tools of that page. A browser with WebMCP

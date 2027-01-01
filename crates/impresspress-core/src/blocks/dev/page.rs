@@ -60,7 +60,23 @@ pub async fn handle(ctx: &dyn Context, shared: &DevShared, msg: &Message) -> Out
         }
     };
     if shared.workspace.offer.frames_site() {
-        return plain(ctx, msg, "Change this site", pages_body(seed.as_ref())).await;
+        let project = match super::repo::project::read(ctx).await {
+            Ok(project) => project,
+            Err(e) => {
+                return super::no_store_db_error_internal(e, "workspace page: project read failed")
+            }
+        };
+        let online = project
+            .online
+            .as_ref()
+            .map(|online| online.address.as_str());
+        return plain(
+            ctx,
+            msg,
+            "Change this site",
+            pages_body(seed.as_ref(), online),
+        )
+        .await;
     }
     // The guide prints the credentials the entry page signs in with
     // (`enter.rs`), while they still open the account.
@@ -407,7 +423,9 @@ pub(super) const DOWNLOAD_PANE_ID: &str = "dev-download";
 /// that person first and to their agent second, prints no password, and is no
 /// page of the administration ([`plain`]). `dev.js` leaves alone what a pane
 /// that is not here would hold.
-fn pages_body(seed: Option<&SeedInfo>) -> Markup {
+///
+/// `online` is the address where the site is online, if it is.
+fn pages_body(seed: Option<&SeedInfo>, online: Option<&str>) -> Markup {
     html! {
         // Shown by `dev.js` when the session has ended.
         div #dev-signed-out .dev-signed-out role="alert" hidden {
@@ -420,8 +438,15 @@ fn pages_body(seed: Option<&SeedInfo>) -> Markup {
             (Card::titled("How this works", html! {
                 p {
                     "Change the site here yourself, or let an AI agent do it. Every change is \
-                     on " a href="/" { "the site" } " at once. The site is a draft: it is kept \
-                     only in this browser."
+                     on " a href="/" { "the site" } " at once"
+                    @if let Some(address) = online {
+                        " in this browser. At " a href=(address) { bdi { (address) } } " nothing \
+                         changes until you press "
+                        a href=(super::online::PATH) { "Put it online" }
+                        " and then \"Publish the change\"."
+                    } @else {
+                        ". The site is a draft: it is kept only in this browser."
+                    }
                 }
                 ul .dev-guide__facts {
                     li {
@@ -433,7 +458,8 @@ fn pages_body(seed: Option<&SeedInfo>) -> Markup {
                         strong { "With an agent: " }
                         "the site is in this browser only, so the agent has to work in this same \
                          browser. Let it open " code { (super::ENTER_PATH) } " on this site, and \
-                         tell it what the site is for."
+                         tell it what "
+                        @if online.is_some() { "to change." } @else { "the site is for." }
                     }
                     li {
                         strong { "With a zip: " }
@@ -664,9 +690,9 @@ pub fn handle_messages_script(msg: &Message) -> OutputStream {
     )
 }
 
-/// Serve [`super::online::SCRIPT_PATH`] and the modules it imports.
-pub fn handle_online_script(msg: &Message) -> OutputStream {
-    let Some((source, hash)) = assets::online_script(msg.path()) else {
+/// Serve the script of a page and the modules it imports ([`assets::module`]).
+pub fn handle_module(msg: &Message) -> OutputStream {
+    let Some((source, hash)) = assets::module(msg.path()) else {
         return super::no_store_error(wafer_run::ErrorCode::NotFound, "endpoint not found");
     };
     asset(
@@ -720,7 +746,7 @@ mod tests {
     fn body_of(offer: Offer) -> String {
         match offer {
             Offer::Everything => body(None, None),
-            Offer::Pages => pages_body(None),
+            Offer::Pages => pages_body(None, None),
         }
         .into_string()
     }
@@ -862,7 +888,7 @@ mod tests {
         };
         for html in [
             body(Some(&seed), Some(("a@example.com", "pw"))).into_string(),
-            pages_body(Some(&seed)).into_string(),
+            pages_body(Some(&seed), None).into_string(),
         ] {
             assert_controls_are_labelled(&html);
         }

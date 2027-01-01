@@ -2,7 +2,13 @@
 
 ## Before you write
 
-Ask your user what they have to put the site online: a computer that can stay
+`dev_status` says in `online` whether the site here is your user's real one, and
+where. Then it is not an example to be replaced: read the files that are here,
+change only what your user asks for, and leave the rest as it is. What you
+change is not online until your user presses "Put it online" and then "Publish
+the change". Say so when you are done.
+
+With nothing in `online`, ask your user what they have to put the site online: a computer that can stay
 on, web hosting, or neither. With neither it stays in this browser for now: say
 so before you begin. Before you promise a place, call `site_places`: it says
 what works where for this site, what is needed, and the steps.

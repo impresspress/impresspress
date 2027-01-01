@@ -129,8 +129,8 @@ use super::{
     data_snapshot,
     files::{read_body, LOST_REMEDY},
     generation::{self, GenerationManifest},
-    no_store, no_store_db_error_internal, no_store_error, no_store_error_status, repo, retention,
-    scaffold,
+    no_store, no_store_db_error_internal, no_store_error, no_store_error_status, replace, repo,
+    retention, scaffold,
     seed::{self, SeedBlock, SeedManifest},
     workspace::{self, FileEntry},
     DevShared,
@@ -240,6 +240,8 @@ struct ReadmeFacts<'a> {
 /// preview reports.
 struct Assembled {
     generation_id: String,
+    /// The fingerprint of the site that is in it ([`repo::project`]).
+    site_sha256: String,
     entries: Vec<Entry>,
     shell_files: u32,
     site_files: u32,
@@ -334,6 +336,7 @@ pub(super) async fn form_in(
 /// The archive as the answer.
 fn zipped(assembled: Assembled) -> OutputStream {
     let short = short_id(&assembled.generation_id);
+    let site_sha256 = assembled.site_sha256.clone();
     let bytes = match archive(assembled) {
         Ok(bytes) => bytes,
         Err(e) => return err_internal("dev export archive", e),
@@ -348,6 +351,8 @@ fn zipped(assembled: Assembled) -> OutputStream {
         // a progress indicator (and the e2e's download assertion) needs and
         // what `Content-Length` would otherwise be the only source of.
         .set_header("X-Export-Bytes", &bytes.len().to_string())
+        // What the page that hands the site over says was online, once it is.
+        .set_header("X-Site-Sha256", &site_sha256)
         .body(bytes, "application/zip")
 }
 
@@ -422,6 +427,7 @@ async fn assemble_pages(
     manifest: GenerationManifest,
     choice: &FormChoice,
 ) -> Result<Assembled, Refusal> {
+    let site_sha256 = replace::fingerprint(&manifest.site).map_err(Refusal::Internal)?;
     // No site of pages can be given a file of that name. One that a sandbox
     // came with would only stand in the way of what the zip says.
     let mut files = manifest.site.files;
@@ -472,6 +478,7 @@ async fn assemble_pages(
     Ok(Assembled {
         site_files: files.len() as u32,
         generation_id: manifest.generation_id,
+        site_sha256,
         entries,
         shell_files: 0,
         blocks: 0,
@@ -743,6 +750,7 @@ async fn assemble(ctx: &dyn Context, shared: &DevShared) -> Result<Assembled, Re
     // those files, then the data snapshot. Fixed order plus `ZipWriter`'s
     // fixed timestamps means two exports of the same generation are
     // byte-identical archives.
+    let site_sha256 = replace::fingerprint(&manifest.site).map_err(Refusal::Internal)?;
     let shell_files = shell.len() as u32;
     let site_files = manifest.site.files.len() as u32;
     let block_count = manifest.blocks.len() as u32;
@@ -780,6 +788,7 @@ async fn assemble(ctx: &dyn Context, shared: &DevShared) -> Result<Assembled, Re
 
     Ok(Assembled {
         generation_id: manifest.generation_id,
+        site_sha256,
         entries,
         shell_files,
         site_files,

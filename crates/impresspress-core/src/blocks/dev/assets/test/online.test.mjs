@@ -70,18 +70,18 @@ const TUESDAY = '2026-12-29T10:00:00+00:00';
  * What the workspace remembers, as `repo/project.rs` does it, and what its site
  * is. `isDown` makes it answer nothing.
  */
-const workspace = (more) => ({ started_at: BEGAN, online: null, zip: zipOf(), isDown: false, ...more });
+const workspace = (more) => ({ started_at: BEGAN, online: null, zip: zipOf(), site: 'first', isDown: false, ...more });
 
 function answerAbout(store, { method, body } = {}) {
   if (method !== 'PATCH') return 200;
-  const { started_at, online, after } = JSON.parse(body);
+  const { started_at, online, after, site_sha256 } = JSON.parse(body);
   if (started_at !== store.started_at) return 409;
   const last = store.online;
   const isNews =
     last?.address === online.address
       ? last.version < online.version || Date.parse(last.published_at) < Date.parse(online.published_at)
       : isDeepStrictEqual(last, after);
-  if (isNews) store.online = online;
+  if (isNews) Object.assign(store, { online, online_site: site_sha256 });
   return 200;
 }
 
@@ -164,7 +164,10 @@ function page(
     async fetch(path, options) {
       requests.push(options?.method ? `${options.method} ${path}` : path);
       if (store.isDown) return { ok: false, status: 500 };
-      if (path === '/b/dev/api/export') return { ok: true, status: 200, blob: async () => new Blob([store.zip]) };
+      if (path === '/b/dev/api/export') {
+        const headers = new Headers({ 'X-Site-Sha256': store.site });
+        return { ok: true, status: 200, headers, blob: async () => new Blob([store.zip]) };
+      }
       assert.equal(path, '/b/dev/api/project');
       const status = answerAbout(store, options);
       const { started_at, online } = store;
@@ -646,7 +649,7 @@ test('a try of another address leaves the pages on their way to the first', asyn
   await again.says('published', BAKERY, asVersion(1, 1));
   assert.deepEqual(store.online, { address: BAKERY, version: 1, published_at: MONDAY });
   const { rounds } = JSON.parse(kept.get('impresspress-dev:hand-over'));
-  assert.deepEqual(rounds, { [BAKERY]: [], [WWW]: [{ round: 2, after: null }] });
+  assert.deepEqual(rounds, { [BAKERY]: [], [WWW]: [{ round: 2, after: { online: null, site_sha256: 'first' } }] });
 });
 
 test('an old answer of one site does not take the place of another', async () => {
@@ -725,11 +728,21 @@ test('a page that is loaded again goes on', async () => {
 
 /** What is said of the last time, with the date as this browser writes it. */
 const last = (version, host, more = '') =>
-  `From here, your pages last went online on ${new Date(MONDAY).toLocaleString(undefined, {
-    dateStyle: 'long',
-    timeStyle: 'short',
-  })}, as version ${version} at ${host}.${more} What you changed since then is not there until ` +
-  'you publish the change.';
+  `The site here is version ${version} of ${host}, online since ${new Date(MONDAY).toLocaleString(
+    undefined,
+    { dateStyle: 'long', timeStyle: 'short' },
+  )}.${more} What you changed here since then is not online until you publish the change.`;
+
+test('the workspace knows which pages are online, and not what was changed since', async () => {
+  const store = workspace();
+  const tab = page(LINUX, { store });
+  tab.paste(BAKERY);
+  tab.submit();
+  await tab.says('ready', BAKERY, { round: 1 });
+  store.site = 'second';
+  await tab.says('published', BAKERY, asVersion(1));
+  assert.equal(store.online_site, 'first');
+});
 
 test('what is online is said from the workspace, in every tab', async () => {
   const store = workspace();

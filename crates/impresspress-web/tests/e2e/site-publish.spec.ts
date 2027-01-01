@@ -130,6 +130,7 @@ test('pages that somebody was faster than are not published', async ({ page, sit
     tab.getByText(/^Version 2 has been online since .* Publishing them now would undo it\.$/),
   ).toBeVisible();
   await expect(button(tab, 'Publish')).toHaveCount(0);
+  await expect(button(tab, 'Change this site')).toBeVisible();
   await isFitForAPhone(tab);
   expect(await online(tab, site)).toBe('Theirs');
   await button(tab, 'Go to my site').click();
