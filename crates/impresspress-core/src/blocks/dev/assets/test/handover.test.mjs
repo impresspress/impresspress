@@ -71,7 +71,7 @@ function page(t, { read = async () => pages(), opens = true, rounds, remember = 
       return read();
     },
     onRounds: (now) => open.push(now),
-    onPublished: (it) => {
+    onPublished: (...it) => {
       online.push(it);
       return remember();
     },
@@ -85,6 +85,8 @@ function page(t, { read = async () => pages(), opens = true, rounds, remember = 
   return { handing, tab, opener, site, log, states, says, open, online };
 }
 
+/** The numbers of the rounds that are open. */
+const numbers = (open) => open.at(-1).map(({ round }) => round);
 const rounds = ({ sent }) => sent.map(([, message]) => message.round);
 const text = ([, { files }]) => new TextDecoder().decode(files[0].bytes);
 
@@ -268,11 +270,14 @@ test('nothing more is handed over after it was stopped', async (t) => {
 });
 
 test('pages that are online are told once, with their version', async (t) => {
-  const { handing, open, online, says } = page(t);
+  let reads = 0;
+  const { handing, tab, open, online, says } = page(t, {
+    read: async () => ({ ...pages(), after: `read ${(reads += 1)}` }),
+  });
   handing.open();
   await says(ready(7));
   await says(ready(8));
-  assert.deepEqual(open.at(-1), [7, 8]);
+  assert.deepEqual(numbers(open), [7, 8]);
   // No round that was answered here.
   for (const round of [6, undefined, null]) await says(published(round, 3));
   assert.deepEqual(online, []);
@@ -280,12 +285,13 @@ test('pages that are online are told once, with their version', async (t) => {
   await says(published(8, 2));
   // What went out before it is over too.
   await says(published(7, 1));
-  assert.deepEqual(online, [{ version: 2, published_at: MONDAY }]);
-  assert.deepEqual(open.at(-1), []);
+  assert.deepEqual(online, [[{ version: 2, published_at: MONDAY }, 'read 2']]);
+  assert.ok(tab.sent.every(([, message]) => !('after' in message)), 'which stays here');
+  assert.deepEqual(numbers(open), []);
 });
 
 test('a round that is open still counts after the page was loaded again', async (t) => {
-  const { states, online, says } = page(t, { rounds: [7] });
+  const { states, online, says } = page(t, { rounds: [{ round: 7 }] });
   await says(published(7, 2));
   assert.deepEqual([states, online.length], [['published'], 1]);
 });
@@ -294,7 +300,7 @@ test('a round is open before its pages leave', async (t) => {
   const { handing, tab, open, says } = page(t);
   const { postMessage } = tab;
   tab.postMessage = (...sent) => {
-    assert.deepEqual(open.at(-1), [7]);
+    assert.deepEqual(numbers(open), [7]);
     postMessage(...sent);
   };
   handing.open();
@@ -329,7 +335,7 @@ test('the next pages wait until the last version is remembered', async (t) => {
 });
 
 test('pages that were read before the last version was known do not go out', async (t) => {
-  const { handing, log, says } = page(t, { rounds: [6] });
+  const { handing, log, says } = page(t, { rounds: [{ round: 6 }] });
   // A press, and only then it turns out that the pages before went online.
   handing.open();
   await says(published(6));
@@ -347,15 +353,15 @@ test('a version that could not be remembered is told again', async (t) => {
   handing.open();
   await says(ready(7));
   await says(published(7));
-  assert.deepEqual(open.at(-1), [7], 'it still counts');
+  assert.deepEqual(numbers(open), [7], 'it still counts');
   fails = false;
   await says(published(7));
   await says(ready(8));
-  assert.deepEqual([online.length, open.at(-1), rounds(tab)], [2, [8], [7, 8]]);
+  assert.deepEqual([online.length, numbers(open), rounds(tab)], [2, [8], [7, 8]]);
 });
 
 test('after a press, what went online before it is no news', async (t) => {
-  const { handing, states, online, says } = page(t, { rounds: [6] });
+  const { handing, states, online, says } = page(t, { rounds: [{ round: 6 }] });
   handing.open();
   await says(published(6));
   assert.deepEqual([states, online.length], [['waiting'], 1]);
@@ -363,7 +369,7 @@ test('after a press, what went online before it is no news', async (t) => {
 
 test('a version that is remembered after another press leaves its rounds alone', async (t) => {
   let done;
-  const { handing, open, says } = page(t, { rounds: [7], remember: () => new Promise((it) => (done = it)) });
+  const { handing, open, says } = page(t, { rounds: [{ round: 7 }], remember: () => new Promise((it) => (done = it)) });
   await says(published(7));
   handing.stop();
   done();

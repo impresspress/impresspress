@@ -22,15 +22,16 @@ const TAB = 'impresspress-site';
 
 /**
  * Hand over what `pages()` gives to the site at `address`, whenever it asks from
- * now on. That is a promise of `{base, published_at, files}`: the version of that
- * site they were made from and when it went online, or `null` for both, and the
- * files, `[{path, bytes}]`.
+ * now on. That is a promise of `{base, published_at, files, after}`: the version of
+ * that site they were made from and when it went online, or `null` for both, the
+ * files, `[{path, bytes}]`, and something to know them by, which stays here.
  *
  * `rounds` are the ones that were answered earlier and may still go online, the
- * oldest first. `onRounds` is told them whenever they change, before the pages
- * leave. `onPublished` is told `{version, published_at}` once pages of one of them
- * are online. It returns a promise, and until that is kept the site gets no other
- * pages. When it is broken, the round still counts as open.
+ * oldest first, as `{round, after}`. `onRounds` is told them whenever they change,
+ * before the pages leave. `onPublished` is told `{version, published_at}` and that
+ * `after` once pages of one of them are online. It returns a promise, and until
+ * that is kept the site gets no other pages. When it is broken, the round still
+ * counts as open.
  *
  * `onState` is told what became of it, by one of these names:
  *
@@ -105,8 +106,10 @@ export function handOver({
       read = null;
     }
     if (isStopped) return;
-    setOpen([...open, round]);
-    const message = { type: 'impresspress-site:files', protocol: PROTOCOL, round, ...handed };
+    const { base, published_at, files, after } = handed;
+    setOpen([...open, { round, after }]);
+    const type = 'impresspress-site:files';
+    const message = { type, protocol: PROTOCOL, round, base, published_at, files };
     source.postMessage(message, address);
   }
 
@@ -117,13 +120,15 @@ export function handOver({
 
   /** Pages that were handed over in `round` are online. */
   async function published({ round, version, published_at }) {
-    if (!open.includes(round)) return;
+    const place = () => open.findIndex((it) => it.round === round);
+    const known = open[place()];
+    if (!known) return;
     // They were read before this was known.
     read = null;
-    const remembered = remembering.then(() => onPublished({ version, published_at }));
+    const remembered = remembering.then(() => onPublished({ version, published_at }, known.after));
     remembering = remembered.then(
       // What was handed over before them does not go online any more.
-      () => setOpen(open.slice(open.indexOf(round) + 1)),
+      () => setOpen(open.slice(place() + 1)),
       () => {},
     );
     await remembering;

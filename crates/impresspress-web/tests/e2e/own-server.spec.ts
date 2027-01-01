@@ -226,6 +226,29 @@ test('a change goes online as the next version, and an old one is refused', asyn
   });
 });
 
+test('what goes online while the browser workspace is at another page is known there', async ({
+  page,
+  site,
+  browser,
+  baseURL,
+}) => {
+  test.setTimeout(300_000);
+  const owner = await page.context().newPage();
+  await siteFor(owner, site, baseURL!);
+  await owner.close();
+  await openPutOnline(page);
+  const tab = await handOver(page, site);
+  await expect(says(page)).toHaveText(ARRIVED);
+  await changeThisSite(page);
+  await publish(tab, 1);
+
+  await goToPutOnline(page);
+  await expect(says(page)).toHaveText(isOnline(site));
+  await publishesChange(page, tab, site, [HOURS, 'Sunday: closed'], 2);
+  const visitor = await (await browser.newContext()).newPage();
+  await reads(visitor, site, 'Sunday: closed');
+});
+
 /**
  * Hold everything in `page`, as a phone does with a tab that nobody looks at:
  * no script runs, no timer ends, and messages wait. What this returns wakes it.

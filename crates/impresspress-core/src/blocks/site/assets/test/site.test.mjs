@@ -183,6 +183,7 @@ function open({
       return timer;
     },
     clearTimeout: (timer) => clearTimeout(timer),
+    setInterval: (...args) => void setInterval(...args).unref?.(),
     navigator: {},
     history: {
       replaceState(_state, _title, address) {
@@ -1391,6 +1392,21 @@ test('the sandbox hears which pages went online, as what and when', async () => 
   const gone = await site({ live: ['two'], kept: tab.kept, addresses: 'https://build.example' });
   assert.ok(gone.at.said.every(([address]) => address === 'https://build.example'));
   assert.deepEqual(published(gone.at), []);
+});
+
+test('the sandbox hears it again while this tab is open', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const { tab, at } = await site({ live: ['one'] });
+  await tab.hand(handOver(3, 'two'));
+  t.mock.timers.tick(60_000);
+  tab.fire('visibilitychange');
+  assert.deepEqual(published(at), [], 'not before');
+  await submit(tab);
+  assert.deepEqual(published(at), [4]);
+  t.mock.timers.tick(5000);
+  assert.deepEqual(published(at), [4, 4]);
+  tab.fire('visibilitychange');
+  assert.deepEqual(published(at), [4, 4, 4]);
 });
 
 test('the same number with another date is another version', async () => {

@@ -53,9 +53,9 @@ const SAYS = {
     'Your site could not be read here, so nothing was handed over. Load this page again, and ' +
     'then press again.',
   arrived: () =>
-    'The pages have arrived. Look at them there and press Publish. If your site says that it ' +
-    'waits for its owner, open the link the program printed, save your key, and go back to that ' +
-    'tab.',
+    'The pages have arrived. Look at them there and press Publish. Keep this page open until ' +
+    'then. If your site says that it waits for its owner, open the link the program printed, save ' +
+    'your key, and go back to that tab.',
   published: (address) => `Your site is online at ${hostOf(address)}.${hereAlone(address)}`,
   // Nothing here knows whether the pages were changed since, nor whether others
   // went online from elsewhere.
@@ -71,8 +71,9 @@ const SAYS = {
  * (`/b/dev/api/project`).
  *
  * `started_at` is the site of this workspace that it is about. `isWhole` says that
- * the pages are to replace all that is there, `rounds` are those of `handOver`,
- * and `state` and `detail` what to say, `null` once the pages are online.
+ * the pages are to replace all that is there, and `state` and `detail` what to
+ * say, `null` once the pages are online. `rounds` has those of `handOver` for each
+ * address: what went to one can still go online after a try of another.
  */
 const HAND_OVER = 'impresspress-dev:hand-over';
 
@@ -199,16 +200,20 @@ export function start(window) {
       base: start?.version ?? null,
       published_at: start?.published_at ?? null,
       files: (await readZip(zip, NO_LIMITS)).files,
+      after: now.online,
     };
   }
 
-  /** The workspace remembers that its pages are `online`. */
-  async function remember(online) {
+  /**
+   * The workspace remembers that its pages are `online`. They were handed over
+   * when it remembered `after`.
+   */
+  async function remember(online, after) {
     const { started_at } = project;
     const answer = await window.fetch(PROJECT, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ started_at, online }),
+      body: JSON.stringify({ started_at, online, after }),
     });
     // They were those of an earlier site, which nothing here follows.
     if (answer.status === 409) return;
@@ -222,7 +227,7 @@ export function start(window) {
     handing?.stop();
     field.value = address;
     nameTheHost();
-    const rounds = kept?.address === address ? kept.rounds : [];
+    const rounds = kept?.rounds ?? {};
     const it = { started_at: project.started_at, address, isWhole, rounds, state: null };
     const keep = (changes) => {
       kept = Object.assign(it, changes);
@@ -231,10 +236,10 @@ export function start(window) {
     handing = handOver({
       window,
       address,
-      rounds,
+      rounds: rounds[address],
       pages: () => pagesFor(address, it.isWhole),
-      onRounds: (open) => keep({ rounds: open }),
-      onPublished: (version) => remember({ address, ...version }),
+      onRounds: (open) => keep({ rounds: { ...rounds, [address]: open } }),
+      onPublished: (version, after) => remember({ address, ...version }, after),
       onState(state, detail) {
         // The others are over once this page is loaded again.
         if (['waiting', 'elsewhere', 'arrived'].includes(state)) keep({ state, detail });
