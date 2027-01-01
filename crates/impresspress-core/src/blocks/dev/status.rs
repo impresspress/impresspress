@@ -30,6 +30,15 @@ async fn build(ctx: &dyn Context, shared: &DevShared) -> Result<StatusResponse, 
     // record — it is a projection of the generation that is live.
     let active = generation::active_from(ctx, &state).await?;
 
+    // One indexed singleton read per poll, like seed_error below, projected to
+    // the `template` column so the poll never drags the guide along.
+    let live = active.as_ref().map(|(row, _manifest)| row);
+    let template = if seed_info::is_of_site_here(&state, live) {
+        seed_info::template(ctx).await?
+    } else {
+        None
+    };
+
     let activation = match state.desired_generation_id {
         Some(generation_id) => Some(ActivationView {
             detail: match state.activation_phase {
@@ -76,14 +85,8 @@ async fn build(ctx: &dyn Context, shared: &DevShared) -> Result<StatusResponse, 
         // the way a store listing is not, and the difference between an empty
         // sandbox that says why and one that does not.
         seed_error: seed::last_failure(ctx).await?,
-        // One indexed singleton read per poll, like seed_error, projected to
-        // the `template` column so the poll never drags the guide along. As
-        // `seed_info::of_site_here` has it: not while another site is here.
-        template: match &active {
-            Some((row, _manifest)) if row.brought_by.is_some() => None,
-            _ => seed_info::template(ctx).await?,
-        },
-        // Another one.
+        template,
+        // One more indexed singleton read.
         online: repo::project::read(ctx).await?.online,
     })
 }

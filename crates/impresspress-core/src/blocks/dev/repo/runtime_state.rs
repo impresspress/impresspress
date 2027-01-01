@@ -110,6 +110,13 @@ impl RuntimeState {
             ..self.clone()
         }
     }
+
+    /// Whether a generation went live here at any time, also where the one
+    /// that is live cannot be read any more.
+    #[cfg(feature = "block-dev")]
+    pub fn was_ever_live(&self) -> bool {
+        self.generation > 0
+    }
 }
 
 impl Default for RuntimeState {

@@ -161,10 +161,11 @@ own.
   with `POST /b/dev/api/site/replace`, which puts all of it in place as one generation, with
   the cause `rollback`, or none of it. Each generation says which site it is of
   (`brought_by`), so another site begins with that one, and with a rollback to a generation
-  of another site. Then `impresspress__dev__project` has no address, and its `started_at` is
-  when that generation was made. What the seed said of its example (`suggested_prompt`,
-  `site_markdown`, `template`) is left out while another site is here. No tool does any of
-  this.
+  of another site. So it does when the generation that was live cannot be read any more:
+  nothing says then which site that was. Then `impresspress__dev__project` has no address,
+  and its `started_at` is when that generation was made. What the seed said of its example
+  (`suggested_prompt`, `site_markdown`, `template`) is left out while another site is here.
+  No tool does any of this.
 - **It takes a site that is online, to change it**, at `/b/dev/change`. `Change this site` on
   the page of a site that runs with `impresspress site` opens it, and hands over the pages that
   are online with their version, by messages between the two tabs (`ui/assets/incoming.js` has
