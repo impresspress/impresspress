@@ -52,6 +52,8 @@ const isAtPutOnline = (page: Page) =>
 
 /** Choose `zip` on the page that opens one, and wait for the question. */
 export async function chooseZip(page: Page, zip: string) {
+  // Nothing has the focus in Firefox in a tab behind another.
+  await page.bringToFront();
   await page.getByLabel('The zip of the site').setInputFiles(zip);
   await expect(page.getByRole('heading', { name: 'Replace the site that is here?' })).toBeFocused();
 }
