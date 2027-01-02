@@ -30,7 +30,8 @@ and "Publish the change" brings them back. No connector, no second key and no zi
   is in it that is not online, it says so first and offers the download. Whoever has begun
   to change the same version can go on with that.
 - Only pages that are online go over, no messages and nothing that waits to be published.
-  They go to the first address in `IMPRESSPRESS__SITE__SANDBOX_ADDRESSES`. The site needs
+  They go to the first address in `IMPRESSPRESS__SITE__SANDBOX_ADDRESSES`, which is
+  `https://build.impresspress.org` until somebody sets another. The site needs
   https, or to be on the same computer.
 - The workspace knows from then on where the site is online, and as which version. So the
   site asks for no tick when the change is published.
@@ -125,7 +126,9 @@ for pages from another device, a browser that is too old, or one that opens no t
   program is pasted, only the address stays.
 - No tool for assistants hands a site over. `site_places` says what its user does.
 - `/b/site` says "New pages from the page where you build your site" when they come from
-  the address that is built in, and names any other.
+  an address that is built in, and names any other. Built in are
+  `https://build.impresspress.org` and `https://sandbox.impresspress.org`. What was built
+  at one of them is in the browser under that address, and not under the other.
 
 **Who has to act.** Nobody.
 

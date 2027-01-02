@@ -82,8 +82,6 @@ gives a visitor's *own* agent the shop's tools once the page is live.
 A sandbox is seeded from a **template**: what generation 0 holds, and the
 site-authoring guide `dev_read_reference` serves as `site_markdown`. Each
 template is its own sandbox; pick one by opening its address.
-https://impresspress.org/build always opens the default sandbox, so a link
-to it keeps working when the default changes.
 
 | Template | Sandbox | What it ships |
 |---|---|---|
@@ -111,7 +109,10 @@ offer = "pages"          # "everything" is the default
 
 A sandbox that offers `pages` is for a site that is pages and nothing else,
 which is what can go online with ImpressPress behind it and no program of its
-own.
+own. The one of `examples/pages-sandbox/` is at https://build.impresspress.org,
+and https://impresspress.org/build leads to it. It answers at
+https://sandbox.impresspress.org as well: what somebody built under one of the
+addresses is in their browser under that one.
 
 - **It keeps** files under `site/`: pages (`.html`, `.htm`), styles (`.css`),
   pictures (`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.avif`, `.svg`, `.ico`),

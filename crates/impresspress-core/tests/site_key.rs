@@ -507,9 +507,10 @@ async fn every_change_needs_a_page_of_this_site() {
         ("Content-Type", "application/json"),
         ("Cookie", cookie.as_str()),
     ];
-    let elsewhere: [&[(&str, &str)]; 5] = [
+    let elsewhere: [&[(&str, &str)]; 6] = [
         &[("Origin", BAKERY), ("Sec-Fetch-Site", "cross-site")],
         &[("Origin", BAKERY), ("Sec-Fetch-Site", "same-site")],
+        &[("Origin", "https://build.impresspress.org")],
         &[("Origin", "https://sandbox.impresspress.org")],
         &[("Origin", "null")],
         &[],
@@ -644,10 +645,11 @@ async fn the_page_loads_nothing_from_elsewhere_and_is_not_kept() {
 #[tokio::test]
 async fn the_page_says_from_which_sandboxes_it_takes_pages() {
     const SETTING: &str = "IMPRESSPRESS__SITE__SANDBOX_ADDRESSES";
+    let built_in = "https://build.impresspress.org https://sandbox.impresspress.org";
     let two = "https://a.example http://localhost:8788";
     for (settings, addresses) in [
-        (vec![], "https://sandbox.impresspress.org"),
-        (vec![(SETTING, "")], "https://sandbox.impresspress.org"),
+        (vec![], built_in),
+        (vec![(SETTING, "")], built_in),
         (vec![(SETTING, two)], two),
     ] {
         let site = Site::waiting_with(1, &settings).await;
@@ -655,8 +657,9 @@ async fn the_page_says_from_which_sandboxes_it_takes_pages() {
         let page = browser.ask(&site, "GET", "/b/site", &Value::Null).await;
         let says = format!("data-addresses=\"{addresses}\"");
         assert!(text(&page).contains(&says), "{settings:?}");
-        // The one that is named in words, whatever the setting says.
-        assert!(text(&page).contains("data-built-in=\"https://sandbox.impresspress.org\""));
+        // Those that are named in words, whatever the setting says.
+        let says = format!("data-built-in=\"{built_in}\"");
+        assert!(text(&page).contains(&says), "{settings:?}");
         // It stays connected to the tab that opened it.
         let isolates = headers(&page, "Cross-Origin-Opener-Policy");
         assert_eq!(isolates, Vec::<&str>::new());

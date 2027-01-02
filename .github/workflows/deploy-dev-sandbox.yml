@@ -2,7 +2,7 @@ name: Deploy dev-sandbox
 
 # Every merge that changes what the sandbox is built from goes to
 # dev.impresspress.org, the blank seed, and to no other sandbox:
-# build-bootstrap.impresspress.org and sandbox.impresspress.org change by hand
+# build-bootstrap.impresspress.org and build.impresspress.org change by hand
 # only (`scripts/check-deploy-triggers.sh`).
 on:
   push:

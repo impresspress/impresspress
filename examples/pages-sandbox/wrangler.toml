@@ -2,7 +2,12 @@
 name = "impresspress-sandbox"
 compatibility_date = "2026-05-01"
 main = "../dev-sandbox/worker.js"
-routes = [{ pattern = "sandbox.impresspress.org", custom_domain = true }]
+# One Worker at two addresses. A browser keeps a site under the address where it
+# was built, so the second is no redirect: who built there finds the site there.
+routes = [
+  { pattern = "build.impresspress.org", custom_domain = true },
+  { pattern = "sandbox.impresspress.org", custom_domain = true },
+]
 
 [assets]
 directory = "./dist"

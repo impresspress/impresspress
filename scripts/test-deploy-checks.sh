@@ -32,18 +32,23 @@ commit() {
   git rev-parse HEAD
 }
 before="$(commit before)"
-mkdir sandbox && touch sandbox/wrangler.toml && git add sandbox
+mkdir sandbox && echo 'routes = [{ pattern = "earlier.example" }]' >sandbox/wrangler.toml && git add sandbox
+moved="$(commit "before it moved")"
+echo "routes = [{ pattern = \"$TMP/live\" }, { pattern = \"earlier.example\" }]" >sandbox/wrangler.toml && git add sandbox
 one="$(commit one)"
 two="$(commit two)"
 three="$(commit three)"
-git update-ref refs/remotes/origin/main "$three"
+echo "routes = [{ pattern = \"$TMP/live\" }]" >sandbox/wrangler.toml && git add sandbox
+lost="$(commit "without the earlier address")"
+git update-ref refs/remotes/origin/main "$lost"
 elsewhere="$(commit elsewhere)"
 # git takes a tag of this name for the branch, unless it is told the whole name.
 git tag origin/main "$elsewhere" 2>/dev/null
 mkdir "$TMP/live"
-check() { env COMMIT="$1" GO_BACK="${2:-false}" "$HERE/check-deploy-commit.sh" "file://$TMP/live" sandbox; }
+check() { env COMMIT="$1" GO_BACK="${2:-false}" "$HERE/check-deploy-commit.sh" "file://$TMP/live" sandbox https://earlier.example; }
 
 expect "an address that was never deployed" "does not answer" check "$two"
+expect "an address that was added and is not made yet" "An address that is added" check "$two"
 echo '<!doctype html>' >"$TMP/live/deployed-commit.txt"
 expect "an address that does not say its commit" "does not say which commit" check "$two" true
 echo "$two" >"$TMP/live/deployed-commit.txt"
@@ -54,7 +59,9 @@ expect "an older commit, on purpose" pass check "$one" true
 expect "a word that is not true" "go back on purpose" check "$one" yes
 expect "a commit that is not on main" "is not on main" check "$elsewhere" true
 expect "a commit nobody has" "is not on main" check 0123456789012345678901234567890123456789
-expect "a commit from before the address" "from before" check "$before" true
+expect "a commit from before the address" "does not name" check "$before" true
+expect "a commit that would take the address away" "does not name file://$TMP/live" check "$moved" true
+expect "a newer commit that would take the other address away" "does not name https://earlier.example" check "$lost"
 for text in "" main "${two:0:12}" "${two^^}" " $two" "$two " "$two"$'\n' "$two"$'\n'"deploy" $'x\n'"$two" "$two;id" '$(touch '"$TMP"'/ran)'; do
   expect "$(printf 'not a commit: %q' "$text")" "has to be its full name" check "$text" true
 done
