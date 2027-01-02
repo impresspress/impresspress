@@ -129,7 +129,9 @@ test('from the example to a server of its own, and on to a second one', async ({
     await goToPutOnline(page);
     await expect(page.getByRole('heading', { name: 'Your site is online' })).toBeVisible();
     await expect(says(page)).toHaveText(
-      new RegExp(`^The site here is version 1 of localhost:${site.port}, online since `),
+      new RegExp(
+        `version 1 of localhost:${site.port}, .* Only your site knows whether something newer is online`,
+      ),
     );
     await pressPublishTheChange(page, site);
     await expect(heading(tab)).toHaveText('New pages for your site');
@@ -217,11 +219,14 @@ test('a change goes online as the next version, and an old one is refused', asyn
     await expect(
       tab.getByText(/^Version 3 has been online since .* Publishing them now would undo it\.$/),
     ).toBeVisible();
+    await expect(
+      tab.getByText(`Press "Change this site" below, here at localhost:${site.port}.`),
+    ).toBeVisible();
     await expect(button(tab, 'Publish')).toHaveCount(0);
     await reads(visitor, site, HOURS);
   });
 
-  await test.step('the way that the refusal names works', async () => {
+  await test.step('"Replace everything" puts the older pages in its place', async () => {
     await page.getByText('Your site did not take the change?').click();
     await button(page, `Replace everything at localhost:${site.port}`).click();
     await expect(heading(tab)).toHaveText('New pages for your site');

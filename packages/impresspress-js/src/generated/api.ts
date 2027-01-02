@@ -3676,7 +3676,9 @@ export interface paths {
                                 published_at: string;
                                 /**
                                  * Format: int64
-                                 * @description The number that the site gave the version.
+                                 * @description The number that the site gave the version. The pages here started from it
+                                 *     or went online as it. Only the site knows whether a newer one is online
+                                 *     now.
                                  */
                                 version: number;
                             } | null;

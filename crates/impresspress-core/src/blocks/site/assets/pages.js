@@ -37,9 +37,11 @@ const AFTER_THE_ZIP =
   'New pages came from the tab where you built your site. You see them after these.';
 const NO_START_PAGE =
   'These pages have no start page (index.html), so the address of your site will show nothing.';
-const NOT_TAKEN_OVER =
-  'Nothing was changed. Press "Change this site" to start from what is online now, and make your ' +
-  'change there again. Your pages stay where you built them until you agree to replace them.';
+// Names the site, because the browser workspace has a page of the same title.
+const notTakenOver = (host) =>
+  `Nothing was changed. Press "Change this site" below, here at ${host}. Another tab then asks ` +
+  'whether the newer pages may replace yours where you build your site. Say yes, and make your ' +
+  'change there again.';
 const ALREADY_ONLINE = 'Nothing changed: these pages are already online.';
 const TAKES_LONG =
   'This takes unusually long. You can go on waiting, or load this page again. That is safe: ' +
@@ -386,7 +388,7 @@ export function newPages(page) {
           `Version ${live.number} has been online since ${dateOf(live.published_at)}, after these pages ` +
           'were started. Publishing them now would undo it.',
         refused: [],
-        next: NOT_TAKEN_OVER,
+        next: notTakenOver(window.location.host),
         isOlder: true,
       });
     }

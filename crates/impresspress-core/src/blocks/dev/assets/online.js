@@ -60,9 +60,9 @@ const SAYS = {
   // They went there from here, or came from there. Nothing here knows whether the
   // pages were changed since, nor whether others went online from elsewhere.
   before: (address, { version, published_at }) =>
-    `The site here is version ${version} of ${hostOf(address)}, online since ` +
-    `${dateOf(published_at)}.${hereAlone(address)} What you changed here since then is not online ` +
-    'until you publish the change.',
+    `The pages here are version ${version} of ${hostOf(address)}, from ${dateOf(published_at)}, plus ` +
+    `anything you changed here since.${hereAlone(address)} A change is not online until you ` +
+    'publish it. Only your site knows whether something newer is online now.',
 };
 
 /**

@@ -18,6 +18,12 @@ Your user puts it online, with "Put it online" in the bar below the site. Never
 ask for the key to their site or for the link that makes it, and leave the tab
 of their site to them.
 
+Does their site refuse the change because something newer is online? Then your
+user presses "Change this site" at their site, not here. Note first what you
+changed: what is online takes the place of the pages here, once your user
+agrees, and you make the change again on it. "Replace everything" would undo
+the newer version.
+
 A zip of a site, such as a download, only your user can open here: with "Open it
 here" in the workspace. It takes the place of the whole site that is here. So
 does a site that is online, with "Change this site" on its own page.
