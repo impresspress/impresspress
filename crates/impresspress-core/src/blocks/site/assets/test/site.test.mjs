@@ -1844,6 +1844,10 @@ test('a site built at the second address goes on at the first, and each hears it
   assert.equal(at.live.number, 4);
   const news = () => at.said.filter(([, { type }]) => type.endsWith(':published'));
   assert.deepEqual(news().map(([address, { version }]) => [address, version]), [[SANDBOX, 4]]);
+  // Also once this tab was loaded again.
+  const again = await site({ live: ['two'], number: 4, kept: tab.kept, addresses: BUILT_IN });
+  const told = again.at.said.filter(([, { type }]) => type.endsWith(':published'));
+  assert.deepEqual(told.map(([address, { version }]) => [address, version]), [[SANDBOX, 4]]);
 
   const workspace = workspaceOf(tab);
   await tab.press('change');

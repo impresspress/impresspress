@@ -55,7 +55,7 @@ jobs:
           COMMIT: ${{ inputs.commit }}
           GO_BACK: ${{ inputs.go_back }}
         run: |
-          scripts/check-deploy-commit.sh https://build.impresspress.org examples/pages-sandbox
+          scripts/check-deploy-commit.sh https://build.impresspress.org examples/pages-sandbox https://sandbox.impresspress.org
           echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
 
   deploy:
@@ -109,7 +109,7 @@ jobs:
         env:
           COMMIT: ${{ needs.check.outputs.commit }}
           GO_BACK: ${{ inputs.go_back }}
-        run: scripts/check-deploy-commit.sh https://build.impresspress.org examples/pages-sandbox
+        run: scripts/check-deploy-commit.sh https://build.impresspress.org examples/pages-sandbox https://sandbox.impresspress.org
 
       - name: Deploy to Cloudflare Workers
         uses: cloudflare/wrangler-action@9acf94ace14e7dc412b076f2c5c20b8ce93c79cd  # v3
