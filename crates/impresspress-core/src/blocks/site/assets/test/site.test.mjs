@@ -10,6 +10,9 @@ import { pack } from '../../../../ui/assets/test/pack.mjs';
 import { dateOf, describe, listOf, scripts, start } from './load.mjs';
 
 const SANDBOX = 'https://sandbox.impresspress.org';
+const BUILD = 'https://build.impresspress.org';
+/** What a site takes pages from until its owner sets something else. */
+const BUILT_IN = `${BUILD} ${SANDBOX}`;
 const CODE = `code_${'7'.repeat(32)}`;
 const ROOM = { max_files: 100, max_site_bytes: 10 * 1024 * 1024, max_file_bytes: 512 * 1024 };
 
@@ -201,7 +204,7 @@ function open({
       getElementById: (id) => {
         if (id === 'page') return page;
         if (id === 'sandboxes') {
-          return { dataset: { addresses, builtIn: SANDBOX, room: JSON.stringify(ROOM) } };
+          return { dataset: { addresses, builtIn: BUILT_IN, room: JSON.stringify(ROOM) } };
         }
         return { content: { cloneNode: () => new StubState(id.replace('state-', '')) } };
       },
@@ -1096,16 +1099,17 @@ test('pages that wait for a key are said', async () => {
   assert.deepEqual(names(tab), ['GET state']);
 });
 
-test('an address that the owner set is named, and the one that is built in is not', async () => {
+test('an address that the owner set is named, and those that are built in are not', async () => {
   const own = 'https://build.example';
   for (const [from, named] of [
+    [BUILD, 'the page where you build your site'],
     [SANDBOX, 'the page where you build your site'],
     [own, own],
   ]) {
     const tab = open({
       answers: { 'GET state': SIGNED_OUT },
       opener: { postMessage() {} },
-      addresses: `${SANDBOX} ${own}`,
+      addresses: `${BUILT_IN} ${own}`,
     });
     await start(tab.window);
     await tab.hand(handOver(null, 'one'), from);
@@ -1362,7 +1366,8 @@ test('an outdated start offers no way past', async () => {
   // The button is at this site, which is named: another page has the same title.
   const next = tab.find('[data-next]').textContent;
   assert.ok(next.includes(`"Change this site" below, here at ${tab.window.location.host}.`), next);
-  assert.match(next, /asks whether the newer pages may replace yours/);
+  // Another address of the workspace can open, where the owner's pages are not.
+  assert.match(next, /shows the newer pages, and asks before it replaces anything\. Say yes/);
   await tab.press('drop');
   assert.equal(tab.state(), 'open');
 
@@ -1828,6 +1833,38 @@ test('pages of another sandbox do not follow what this one published', async () 
   await submit(tab);
   await tab.hand(handOver(3, 'three'), other);
   assert.equal(tab.state(), 'cannot');
+});
+
+test('a site built at the second address goes on at the first, and each hears its own', async () => {
+  const { tab, at } = await site({ live: ['one'], addresses: BUILT_IN });
+  const asked = new Set(at.said.map(([address]) => address));
+  assert.deepEqual([...asked], [BUILD, SANDBOX]);
+  await tab.hand(handOver(3, 'two'), SANDBOX);
+  await submit(tab);
+  assert.equal(at.live.number, 4);
+  const news = () => at.said.filter(([, { type }]) => type.endsWith(':published'));
+  assert.deepEqual(news().map(([address, { version }]) => [address, version]), [[SANDBOX, 4]]);
+
+  const workspace = workspaceOf(tab);
+  await tab.press('change');
+  assert.equal(tab.opened[0][0], `${BUILD}/b/dev/enter?to=change`);
+  await workspace.asks(7, { origin: SANDBOX });
+  assert.deepEqual(workspace.got, []);
+  await workspace.asks(8, { origin: BUILD });
+  const [[address, { base }]] = workspace.got;
+  assert.deepEqual([address, base], [BUILD, 4]);
+
+  // The change comes back without a tick, and only who handed it over hears of it.
+  await tab.hand({ ...handOver(4, 'three'), published_at: DATE }, BUILD);
+  assert.equal(tab.find('[data-replaces]').isGone, true);
+  await submit(tab);
+  assert.equal(at.live.number, 5);
+  assert.deepEqual(news().slice(1).map(([to, { version }]) => [to, version]), [[BUILD, 5]]);
+
+  // What is still at the second address started from an earlier version.
+  await tab.hand({ ...handOver(4, 'four'), published_at: DATE }, SANDBOX);
+  assert.equal(tab.state(), 'cannot');
+  assert.equal(at.live.number, 5);
 });
 
 test('a publication that nobody saw arrive is said when it is found', async () => {

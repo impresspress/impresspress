@@ -97,13 +97,13 @@ pub(super) async fn page(ctx: &dyn Context) -> Result<OutputStream, WaferError> 
         ))
 }
 
-/// `sandboxes` are the addresses that the script takes pages from. The one that
-/// is built in needs no address when it is named. The first is where the site is
+/// `sandboxes` are the addresses that the script takes pages from. Those
+/// that are built in need no address when they are named. The first is where the site is
 /// changed, and has room for so much.
 fn document(sandboxes: &str) -> Markup {
     let room = json!(Limits::STANDARD).to_string();
     let states = html! {
-        template #sandboxes data-addresses=(sandboxes) data-built-in=(config::SANDBOX) data-room=(room) {}
+        template #sandboxes data-addresses=(sandboxes) data-built-in=(config::SANDBOXES) data-room=(room) {}
         (state("insecure", "This page needs a protected connection", html! {
             p {
                 "The key must not travel over an unprotected connection. Open this page \

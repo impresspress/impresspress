@@ -167,11 +167,11 @@ function ifNavigatedAway(error: unknown): 'navigated away' {
  * shell pulls `/webllm-engine.js` and `/embed-engine.js` as modules, and
  * neither `load` nor `domcontentloaded` fires promptly behind them.
  */
-export async function bootServiceWorker(page: Page) {
+export async function bootServiceWorker(page: Page, address = '/') {
   // Before the navigation that registers the worker: the listener has to be
   // in place before the worker exists, or its boot-time logs are lost.
   forwardSandboxDiagnostics(page);
-  await page.goto('/', { waitUntil: 'commit' });
+  await page.goto(address, { waitUntil: 'commit' });
   await page.waitForFunction(() => navigator.serviceWorker.controller !== null, null, {
     timeout: 120_000,
   });

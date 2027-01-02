@@ -83,8 +83,11 @@ One of its tests lets the browser workspace sleep for two minutes.
 
 ## Deploy
 
-Its address is `sandbox.impresspress.org`, a Cloudflare Worker that serves the
-bundle's files ([`wrangler.toml`](wrangler.toml)). No merge changes it. Somebody
+Its address is `build.impresspress.org`, a Cloudflare Worker that serves the
+bundle's files ([`wrangler.toml`](wrangler.toml)). The same Worker answers at
+`sandbox.impresspress.org`, which was the address before. A browser keeps a site
+under the address where it was built, so that one stays and leads nowhere else.
+No merge changes the Worker. Somebody
 names a commit of `main`:
 
 ```sh
@@ -95,22 +98,39 @@ The workflow refuses a commit that is not on `main`. The address says which
 commit it is at; ask it with
 
 ```sh
-curl https://sandbox.impresspress.org/deployed-commit.txt
+curl https://build.impresspress.org/deployed-commit.txt
 ```
 
 and not in a browser, where the visitor's own site answers after the first
 visit. A commit that does not contain that
 one would take the address back, so it is refused too, unless going back is
-meant: add `-f go_back=true`.
+meant: add `-f go_back=true`. To go back to before the Worker had the address
+`build.impresspress.org`, revert on `main` and deploy that: the old commit itself
+would take the address away.
 
 **The first time** is by hand, with `wrangler` signed in to the account that has
 the zone `impresspress.org`, because it makes the Worker `impresspress-sandbox`
-and attaches the address. In a clean checkout of the commit, after the build
+and attaches its addresses. In a clean checkout of the commit, after the build
 above:
 
 ```sh
 git rev-parse HEAD > examples/pages-sandbox/dist/deployed-commit.txt
 cd examples/pages-sandbox && wrangler deploy
 ```
+
+**An address that is added to `wrangler.toml` later** is made by hand as well,
+before the next deploy, which asks the first address for its commit. In a clean
+checkout of `main`:
+
+```sh
+mkdir -p examples/pages-sandbox/dist
+cd examples/pages-sandbox && wrangler triggers deploy
+```
+
+It attaches the addresses in `wrangler.toml` to the Worker as it is and uploads
+nothing, so every address shows what is online already. The command only wants the
+directory `dist` to be there, and it can be empty. Run it in a terminal: there it
+asks before it takes a name that something else uses. An address that is not in
+the file any more is taken away, so keep both.
 
 `wrangler deploy --dry-run` shows what would be deployed and uploads nothing.

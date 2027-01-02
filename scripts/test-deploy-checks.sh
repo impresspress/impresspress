@@ -32,7 +32,9 @@ commit() {
   git rev-parse HEAD
 }
 before="$(commit before)"
-mkdir sandbox && touch sandbox/wrangler.toml && git add sandbox
+mkdir sandbox && echo 'routes = [{ pattern = "earlier.example" }]' >sandbox/wrangler.toml && git add sandbox
+moved="$(commit "before it moved")"
+echo "routes = [{ pattern = \"$TMP/live\" }, { pattern = \"earlier.example\" }]" >sandbox/wrangler.toml && git add sandbox
 one="$(commit one)"
 two="$(commit two)"
 three="$(commit three)"
@@ -55,6 +57,7 @@ expect "a word that is not true" "go back on purpose" check "$one" yes
 expect "a commit that is not on main" "is not on main" check "$elsewhere" true
 expect "a commit nobody has" "is not on main" check 0123456789012345678901234567890123456789
 expect "a commit from before the address" "from before" check "$before" true
+expect "a commit that would take the address away" "from before" check "$moved" true
 for text in "" main "${two:0:12}" "${two^^}" " $two" "$two " "$two"$'\n' "$two"$'\n'"deploy" $'x\n'"$two" "$two;id" '$(touch '"$TMP"'/ran)'; do
   expect "$(printf 'not a commit: %q' "$text")" "has to be its full name" check "$text" true
 done

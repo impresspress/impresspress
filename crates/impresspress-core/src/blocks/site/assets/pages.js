@@ -39,9 +39,9 @@ const NO_START_PAGE =
   'These pages have no start page (index.html), so the address of your site will show nothing.';
 // Names the site, because the browser workspace has a page of the same title.
 const notTakenOver = (host) =>
-  `Nothing was changed. Press "Change this site" below, here at ${host}. Another tab then asks ` +
-  'whether the newer pages may replace yours where you build your site. Say yes, and make your ' +
-  'change there again.';
+  `Nothing was changed. Press "Change this site" below, here at ${host}. Another tab then shows ` +
+  'the newer pages, and asks before it replaces anything. Say yes, and make your change there ' +
+  'again.';
 const ALREADY_ONLINE = 'Nothing changed: these pages are already online.';
 const TAKES_LONG =
   'This takes unusually long. You can go on waiting, or load this page again. That is safe: ' +
@@ -131,11 +131,12 @@ export function newPages(page) {
   const { document } = window;
   const { addresses: listed, builtIn } = document.getElementById('sandboxes').dataset;
   const addresses = listed.split(/\s+/).filter(Boolean);
+  const isBuiltIn = (address) => builtIn.split(' ').includes(address);
 
   /** Where the pages came from: the sandbox at `from`, or a zip with this name. */
   function origin({ from, zip }) {
     if (!from) return `Pages from the zip ${isolated(zip)}`;
-    return `New pages from ${from === builtIn ? 'the page where you build your site' : from}`;
+    return `New pages from ${isBuiltIn(from) ? 'the page where you build your site' : from}`;
   }
 
   // How many sets of pages came.

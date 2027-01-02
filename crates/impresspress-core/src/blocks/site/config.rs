@@ -21,8 +21,11 @@ const MOST_FILE_KB: u32 = 8_192;
 /// lowered.
 pub const MOST_FILE_BYTES: usize = MOST_FILE_KB as usize * 1024;
 
-/// Where a site takes pages from when [`SANDBOX_ADDRESSES_KEY`] is empty.
-pub(super) const SANDBOX: &str = "https://sandbox.impresspress.org";
+/// Where a site takes pages from when [`SANDBOX_ADDRESSES_KEY`] is empty: two
+/// addresses of one sandbox. A browser keeps what was built under the address
+/// where that was done, so both stay. A site is changed at the first.
+pub(super) const SANDBOXES: &str =
+    "https://build.impresspress.org https://sandbox.impresspress.org";
 
 /// The settings the block declares.
 pub fn config_vars() -> Vec<ConfigVar> {
@@ -61,9 +64,10 @@ pub fn config_vars() -> Vec<ConfigVar> {
         .optional(),
         ConfigVar::new(
             SANDBOX_ADDRESSES_KEY,
-            "The addresses of the sandboxes this site takes pages from, separated by spaces. \
-             Each starts with https://, or with http:// on this computer, and has no path.",
-            SANDBOX,
+            "The addresses where pages for this site are built, separated by spaces. It takes \
+             pages from each of them, and \"Change this site\" opens the first. Each starts \
+             with https://, or with http:// on this computer, and has no path.",
+            SANDBOXES,
         )
         .name("Sandbox addresses")
         .optional(),
@@ -117,7 +121,7 @@ fn check_addresses(value: &str) -> Result<(), String> {
         });
         if !usable {
             return Err(
-                "must be addresses such as https://sandbox.example.com, separated by spaces: in \
+                "must be addresses such as https://build.example.com, separated by spaces: in \
                  lower case, without a path, and with http:// only on this computer"
                     .into(),
             );
@@ -144,7 +148,7 @@ pub async fn limits(ctx: &dyn Context) -> Result<Limits, WaferError> {
 pub(super) async fn sandbox_addresses(ctx: &dyn Context) -> Result<String, WaferError> {
     let addresses = config::get_default(ctx, SANDBOX_ADDRESSES_KEY, "").await?;
     Ok(if addresses.trim().is_empty() {
-        SANDBOX.to_string()
+        SANDBOXES.to_string()
     } else {
         addresses
     })

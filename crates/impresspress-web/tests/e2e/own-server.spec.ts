@@ -268,13 +268,18 @@ test('what goes online while the browser workspace is at another page is known t
  * Press "Publish the change" in `page`. The pages arrive in `tab`, the one of the
  * site that opened `page`, or in a new one where the browser does not find it.
  */
-async function publishesBack(page: Page, tab: Page, site: LiveSite) {
+async function bringsBack(page: Page, tab: Page, site: LiveSite) {
   const before = page.context().pages();
-  await goToPutOnline(page);
   await pressPublishTheChange(page, site);
   await expect(says(page)).toHaveText(ARRIVED);
   const opened = page.context().pages().filter((it) => !before.includes(it));
-  const there = opened.length > 0 ? opened[0] : tab;
+  return opened.length > 0 ? opened[0] : tab;
+}
+
+/** The same from any page of the workspace, with a change that the site takes. */
+async function publishesBack(page: Page, tab: Page, site: LiveSite) {
+  await goToPutOnline(page);
+  const there = await bringsBack(page, tab, site);
   await expect(there.getByText('Changed (1)')).toBeVisible();
   await expect(there.getByLabel('Replace the whole site')).toHaveCount(0);
   return there;
@@ -360,6 +365,60 @@ test('a site is changed from a browser that never saw it, and what is outdated l
     await publish(await publishesBack(again, tab, site), 4);
     await reads(visitor, site, 'Sunday: open');
   });
+});
+
+test('a site that was built at the earlier address is changed at the first one', async ({
+  site,
+  browser,
+  baseURL,
+}) => {
+  test.setTimeout(300_000);
+  // The same workspace at a second address, with a storage of its own. Both were
+  // visited before, because the plain host of this test has no page `/b/dev/enter`.
+  const earlier = baseURL!.replace('127.0.0.1', 'localhost');
+  const context = await browser.newContext({ baseURL: earlier });
+  await bootServiceWorker(await context.newPage(), `${baseURL}/`);
+  const page = await context.newPage();
+  await siteFor(await context.newPage(), site, `${baseURL} ${earlier}`);
+  const host = `localhost:${site.port}`;
+  await openPutOnline(page);
+  const tab = await handOver(page, site);
+  await publish(tab, 1);
+  await expect(says(page)).toHaveText(isOnline(site));
+  await changeThisSite(page);
+  await rewrite(page, HOURS, 'Sunday: closed');
+
+  const there = await test.step('the first address gets what is online', async () => {
+    const there = await pressChangeThisSite(tab, host);
+    expect(new URL(there.url()).origin).toBe(baseURL);
+    await expect(question(there, host)).toContainText('version 1, 7 files');
+    await expect(question(there, host).getByText('There is work in this browser')).toBeHidden();
+    await takeTheSite(there, host);
+    await there.getByRole('link', { name: 'Change it', exact: true }).click();
+    await there.waitForURL((url) => url.pathname === '/b/dev', { timeout: 60_000 });
+    await expect(there.locator('#dev-console-run')).toBeEnabled({ timeout: 60_000 });
+    await rewrite(there, HOURS, 'Sunday: open');
+    return there;
+  });
+
+  await test.step('and hears of the version that it published', async () => {
+    await there.goto(`${baseURL}/b/dev/online`);
+    const back = await bringsBack(there, tab, site);
+    await expect(back.getByText('Changed (1)')).toBeVisible();
+    await expect(back.getByLabel('Replace the whole site')).toHaveCount(0);
+    await publish(back, 2);
+    await expect(says(there)).toHaveText(isOnline(site));
+  });
+
+  await test.step('what was made at the earlier address is still there', async () => {
+    await goToPutOnline(page);
+    await expect(says(page)).toContainText(`version 1 of ${host}`);
+    await page.goto('/');
+    await expect(page.getByText('Sunday: closed')).toBeVisible();
+    await goToPutOnline(page);
+    await expect(heading(await bringsBack(page, tab, site))).toHaveText('These pages cannot go online');
+  });
+  await context.close();
 });
 
 test('what is changed here before the yes is not lost with it', async ({ page, site, baseURL }) => {
