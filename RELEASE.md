@@ -5646,10 +5646,10 @@ gh workflow run release.yml --ref main -f dry_run=true
 
 # 3. Tag the release. The tag MUST be `v` + the workspace version in
 #    Cargo.toml, or the `verify-tag` job fails the run before anything builds.
-git tag v0.1.0
+git tag v0.2.0
 
 # 4. Push the tag — this triggers the release workflow, which ends with a draft
-git push origin v0.1.0
+git push origin v0.2.0
 ```
 
 The [Release workflow](../../actions/workflows/release.yml) does this:
@@ -5667,14 +5667,14 @@ If step 4 fails, delete the draft it may have left, which
 can lack some of the packages, and run it again:
 
 ```bash
-gh release delete v0.1.0          # the draft; the tag stays
+gh release delete v0.2.0          # the draft; the tag stays
 gh run rerun <run-id> --failed
 ```
 
 Step 2's artifacts are still attached to that run, so nothing rebuilds. While the
 tag has a draft the job stops: with two drafts of one tag, the command that
 publishes could take the wrong one. GitHub re-runs a run for 30 days. After that,
-`gh workflow run release.yml --ref v0.1.0 -f dry_run=false` starts a new one,
+`gh workflow run release.yml --ref v0.2.0 -f dry_run=false` starts a new one,
 which rebuilds all five targets. Either way, do not retag.
 
 ## After Release
@@ -5683,18 +5683,18 @@ The run leaves a draft, which only the maintainers see. The tag is public, and s
 is the page of the run: it lists the packages, and anyone signed in to GitHub can
 download them there for 90 days. Look at the draft first:
 
-- [ ] `gh release view v0.1.0` says it is a draft and lists all 5 packages
+- [ ] `gh release view v0.2.0` says it is a draft and lists all 5 packages
 - [ ] Download and smoke-test at least one:
-      `gh release download v0.1.0 --pattern impresspress-linux-amd64.tar.gz`
+      `gh release download v0.2.0 --pattern impresspress-linux-amd64.tar.gz`
 - [ ] Read its text once more. To change it, change the file and run
-      `gh release edit v0.1.0 --notes-file docs/releases/v0.1.0.md`, which
+      `gh release edit v0.2.0 --notes-file docs/releases/v0.2.0.md`, which
       leaves it a draft
 
 Then publish it. The download links on impresspress.org are
 `releases/latest/download/…`, so the release has to be the one labelled "Latest":
 
 ```bash
-gh release edit v0.1.0 --draft=false --latest
+gh release edit v0.2.0 --draft=false --latest
 ```
 
 - [ ] A link of impresspress.org downloads this version:
@@ -5713,19 +5713,19 @@ builds.
 ```bash
 # 1. Create a hotfix branch
 git checkout main && git pull
-git checkout -b hotfix/v0.1.1
+git checkout -b hotfix/v0.2.1
 
-# 2. Fix the bug, bump [workspace.package] version to 0.1.1 in Cargo.toml AND
+# 2. Fix the bug, bump [workspace.package] version to 0.2.1 in Cargo.toml AND
 #    write docs/releases/<tag>.md, then commit and push all three together
-git push -u origin hotfix/v0.1.1
+git push -u origin hotfix/v0.2.1
 
 # 3. Open a PR — CI must pass, 1 approval required
 gh pr create --title "fix: critical bug description"
 
 # 4. After merge, tag the patch release — v + the version just landed
 git checkout main && git pull
-git tag v0.1.1
-git push origin v0.1.1
+git tag v0.2.1
+git push origin v0.2.1
 
 # 5. Look at the draft and publish it (see "After Release")
 ```
@@ -5737,20 +5737,20 @@ release first and its tag after it. This does both, for a draft and for a
 published release, and deletes your local tag too:
 
 ```bash
-gh release delete v0.1.0 --cleanup-tag
+gh release delete v0.2.0 --cleanup-tag
 ```
 
 Do not start with the tag. A draft whose tag is gone can still be published, and
 GitHub then makes the tag anew at whatever `main` is by then, under packages
 that were built from another commit.
 
-Only when the run stopped before it made a draft (`gh release view v0.1.0` says
+Only when the run stopped before it made a draft (`gh release view v0.2.0` says
 `release not found`) is there no release to delete, and the command above does
 nothing. Then delete the tag itself, locally and on GitHub:
 
 ```bash
-git tag -d v0.1.0
-git push origin --delete v0.1.0
+git tag -d v0.2.0
+git push origin --delete v0.2.0
 ```
 
 If the release was public, users who already downloaded the binary still have it,
