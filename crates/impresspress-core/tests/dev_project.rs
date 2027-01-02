@@ -153,6 +153,8 @@ fn an_assistant_reads_what_helps_when_the_site_refuses_a_change() {
         "something newer is online",
         "\"Change this site\" at their site",
         "not here",
+        "Note first what you changed",
+        "takes the place of the pages here, once your user agrees",
         "make the change again",
         "\"Replace everything\" would undo",
     ] {

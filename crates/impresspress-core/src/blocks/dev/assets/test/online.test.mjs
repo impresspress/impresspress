@@ -733,7 +733,7 @@ test('a page that is loaded again goes on', async () => {
 function saysLast(tab, version, host) {
   const text = said(tab);
   const date = new Date(MONDAY).toLocaleString(undefined, { dateStyle: 'long', timeStyle: 'short' });
-  for (const it of [`version ${version} of ${host}`, date, 'not online until you publish']) {
+  for (const it of [`version ${version} of ${host}`, date, 'plus anything you changed', 'not online until']) {
     assert.ok(text.includes(it), text);
   }
   assert.match(text, /Only your site knows whether something newer is online/);

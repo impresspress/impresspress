@@ -226,7 +226,7 @@ test('a change goes online as the next version, and an old one is refused', asyn
     await reads(visitor, site, HOURS);
   });
 
-  await test.step('the way that the refusal names works', async () => {
+  await test.step('"Replace everything" puts the older pages in its place', async () => {
     await page.getByText('Your site did not take the change?').click();
     await button(page, `Replace everything at localhost:${site.port}`).click();
     await expect(heading(tab)).toHaveText('New pages for your site');

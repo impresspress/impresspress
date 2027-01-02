@@ -773,8 +773,9 @@ pub struct SitePlaces {
 pub struct Project {
     /// When the site was begun. A workspace that starts anew has another one.
     pub started_at: String,
-    /// What is online of it: the last version that went there from here, or the
-    /// one that came from there. Null when neither did.
+    /// Where it is online, and the version its pages follow: the last one that
+    /// went there from here, or the one that came from there. Null when neither
+    /// did.
     pub online: Option<Publication>,
 }
 
